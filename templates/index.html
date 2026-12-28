@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TripMate Pro — Multi-Agent Travel Planner</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+    <div class="page-bg" aria-hidden="true">
+        <div class="gradient-circle circle-1"></div>
+        <div class="gradient-circle circle-2"></div>
+        <div class="gradient-circle circle-3"></div>
+        <div class="grain"></div>
+    </div>
+
+    <nav class="topbar">
+        <a class="brand" href="/">
+            <span class="brand-mark">✈</span>
+            <span>TripMate <em>Pro</em></span>
+        </a>
+        <div class="status-pill">
+            <span class="status-dot"></span>
+            <span id="modeText">Online</span>
+        </div>
+    </nav>
+
+    <main class="app-container">
+        <header class="hero-section">
+            <div class="badge">LangGraph multi-agent planner</div>
+            <h1>Travel plans that <span>check, retry and ask you first</span></h1>
+            <p class="hero-sub">Flights · Hotels · Trains · Buses · Cabs — all in one place.</p>
+            <div class="hero-chips">
+                <span>⚡ Parallel search</span>
+                <span>🔁 Budget loop</span>
+                <span>🧑 Your approval</span>
+                <span>🇮🇳 India-first</span>
+            </div>
+        </header>
+
+        <section class="planner-card">
+            <div class="card-header">
+                <h2>Where to?</h2>
+                <span class="hint">Ctrl + Enter to search</span>
+            </div>
+
+            <div class="input-area">
+                <textarea
+                    id="userInput"
+                    rows="2"
+                    maxlength="2000"
+                    placeholder="4-day trip from Delhi to Manali under ₹20,000"
+                ></textarea>
+                <button id="sendBtn" class="primary-btn" type="button">
+                    <span id="btnText">Generate options</span>
+                    <span id="btnLoader" class="loader hidden" aria-hidden="true"></span>
+                </button>
+            </div>
+
+            <div class="quick-prompts">
+                <button class="chip" type="button" data-prompt="Plan a 5-day trip from Delhi to Manali under ₹20,000">🏔️ Manali · ₹20k</button>
+                <button class="chip" type="button" data-prompt="Plan a 4-day trip from Delhi to Munsiyari under ₹18,000">⛰️ Munsiyari · ₹18k</button>
+                <button class="chip" type="button" data-prompt="Plan a 3-day weekend getaway from Delhi to Rishikesh under ₹10,000">🌊 Rishikesh · ₹10k</button>
+                <button class="chip" type="button" data-prompt="Plan a 4-day trip from Mumbai to Goa under ₹25,000">🏖️ Goa · ₹25k</button>
+                <button class="chip" type="button" data-prompt="Plan a 5-day trip from Bengaluru to Munnar under ₹30,000">🍃 Munnar · ₹30k</button>
+            </div>
+        </section>
+
+        <section id="traceSection" class="panel-section hidden">
+            <div class="section-head">
+                <h2>Agent trace</h2>
+                <span id="traceMeta" class="meta"></span>
+            </div>
+            <div id="parallelBanner" class="parallel-banner hidden"></div>
+            <ol id="traceList" class="trace-list"></ol>
+        </section>
+
+        <section id="approvalSection" class="panel-section approval-section hidden">
+            <div class="section-head">
+                <h2>Review &amp; approve</h2>
+                <span id="iterationPill" class="pill hidden"></span>
+            </div>
+            <p id="approvalMessage" class="approval-message"></p>
+
+            <div id="budgetSummary" class="budget-summary"></div>
+
+            <div class="option-grids">
+                <div>
+                    <h3><span class="step-dot">1</span> Pick a flight</h3>
+                    <div id="flightOptions" class="option-list" role="radiogroup" aria-label="Flight options"></div>
+                </div>
+                <div>
+                    <h3><span class="step-dot">2</span> Pick a hotel</h3>
+                    <div id="hotelOptions" class="option-list" role="radiogroup" aria-label="Hotel options"></div>
+                </div>
+            </div>
+
+            <div class="transport-section">
+                <h3>How to reach <span class="h3-sub">all modes, round trip</span></h3>
+                <div id="transportOptions" class="transport-list"></div>
+            </div>
+
+            <div class="approval-controls">
+                <div class="budget-edit">
+                    <label for="budgetInput">Budget</label>
+                    <input id="budgetInput" type="number" min="1000" step="500" inputmode="numeric" />
+                    <button id="recheckBtn" class="ghost-btn" type="button">Update budget</button>
+                </div>
+                <div class="approval-actions">
+                    <button id="cheaperBtn" class="ghost-btn" type="button">🔁 Cheaper</button>
+                    <button id="approveBtn" class="primary-btn" type="button">Approve &amp; build plan</button>
+                </div>
+            </div>
+        </section>
+
+        <section id="resultSection" class="panel-section result-section hidden">
+            <div class="result-header">
+                <div>
+                    <h2>Your travel plan</h2>
+                    <p id="resultMeta" class="meta"></p>
+                </div>
+                <div class="result-actions no-print">
+                    <button id="copyBtn" class="ghost-btn" type="button">Copy</button>
+                    <button id="downloadBtn" class="ghost-btn" type="button">Download .md</button>
+                    <button id="printBtn" class="ghost-btn" type="button">Print / PDF</button>
+                </div>
+            </div>
+            <div id="resultBox" class="result-box"></div>
+        </section>
+
+        <section id="errorBox" class="error-box hidden" role="alert"></section>
+
+        <section class="panel-section history-section no-print">
+            <div class="section-head">
+                <h2>Recent trips</h2>
+                <span class="meta">Saved in SQLite</span>
+            </div>
+            <div id="historyList" class="history-list">
+                <p class="muted">No saved trips yet.</p>
+            </div>
+        </section>
+    </main>
+
+    <footer>
+        FastAPI · LangGraph · Groq · SerpApi · RailCore · UpScrape · SQLite
+    </footer>
+
+    <!-- Markdown renderer (optional: the app falls back to plain text if offline) -->
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="/static/app.js"></script>
+</body>
+</html>
