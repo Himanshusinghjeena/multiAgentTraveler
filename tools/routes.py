@@ -459,6 +459,55 @@ def _towns_along(points: list[tuple[float, float]], origin: str, dest: str,
     return names
 
 
+def _simplify_points(points, limit: int = 120) -> list[list[float]]:
+    """Normalize map points to ``[lat, lon]`` and cap the count for the UI."""
+    cleaned = [
+        [round(float(point[0]), 5), round(float(point[1]), 5)]
+        for point in points or []
+        if len(point) >= 2
+    ]
+    if len(cleaned) <= limit:
+        return cleaned
+    step = (len(cleaned) - 1) / (limit - 1)
+    picked = [cleaned[round(index * step)] for index in range(limit)]
+    picked[-1] = cleaned[-1]
+    return picked
+
+
+def _map_marker(name: str, coords: tuple[float, float] | None, kind: str) -> dict | None:
+    if not coords:
+        return None
+    return {
+        "name": name,
+        "lat": round(float(coords[0]), 5),
+        "lon": round(float(coords[1]), 5),
+        "kind": kind,
+    }
+
+
+def _via_markers(via: list[str] | None, skip: set[str] | None = None) -> list[dict]:
+    markers: list[dict] = []
+    seen = {name.lower() for name in (skip or set())}
+    for name in via or []:
+        key = name.lower()
+        if key in seen:
+            continue
+        marker = _map_marker(name, _town_coords(name), "town")
+        if marker:
+            markers.append(marker)
+            seen.add(key)
+    return markers
+
+
+def _map_payload(points, markers: list[dict | None]) -> dict | None:
+    """Leaflet-ready route data for one transport option (no API key needed)."""
+    clean_points = _simplify_points(points or [])
+    clean_markers = [marker for marker in markers if marker]
+    if not clean_points and not clean_markers:
+        return None
+    return {"points": clean_points, "markers": clean_markers}
+
+
 def _haversine_route(a: tuple[float, float], b: tuple[float, float],
                      origin: str, dest: str) -> dict:
     distance = max(_haversine_km(a[0], a[1], b[0], b[1]) * 1.25, 5.0)
@@ -472,6 +521,7 @@ def _haversine_route(a: tuple[float, float], b: tuple[float, float],
         "distance_km": round(distance),
         "duration_minutes": round(distance / 45.0 * 60.0),
         "via": _towns_along(points, origin, dest, tolerance_km=28.0),
+        "points": _simplify_points(points),
         "source": "estimate",
     }
 
@@ -498,6 +548,7 @@ def _road_route(a: tuple[float, float], b: tuple[float, float],
                     "distance_km": round(float(data["distance"]) / 1000.0),
                     "duration_minutes": round(float(data["duration"]) / 60.0 * ROAD_TRAFFIC_FACTOR),
                     "via": _towns_along(points, origin, dest),
+                    "points": _simplify_points(points),
                     "source": "osrm",
                 }
         except Exception as exc:  # noqa: BLE001 - offline fallback
@@ -506,6 +557,39 @@ def _road_route(a: tuple[float, float], b: tuple[float, float],
         route = _haversine_route(a, b, origin, dest)
     _ROAD_CACHE[key] = route
     return dict(route)
+
+
+def _road_chain(names_coords: list[tuple[str, tuple[float, float]]], online: bool) -> dict:
+    """Combine road legs through stopovers into one distance/time/route."""
+    if len(names_coords) < 2:
+        return {
+            "distance_km": 0, "duration_minutes": 0, "via": [],
+            "points": [], "source": "estimate",
+        }
+    distance = minutes = 0
+    via: list[str] = []
+    points: list[tuple[float, float]] = []
+    source = "estimate"
+    for (name_a, a), (name_b, b) in zip(names_coords, names_coords[1:]):
+        road = _road_route(a, b, name_a, name_b, online)
+        distance += int(road.get("distance_km") or 0)
+        minutes += int(road.get("duration_minutes") or 0)
+        for town in road.get("via") or []:
+            if town not in via:
+                via.append(town)
+        for point in road.get("points") or []:
+            coords = (float(point[0]), float(point[1]))
+            if not points or coords != points[-1]:
+                points.append(coords)
+        if road.get("source") == "osrm":
+            source = "osrm"
+    return {
+        "distance_km": round(distance),
+        "duration_minutes": round(minutes),
+        "via": via,
+        "points": points,
+        "source": source,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -561,6 +645,28 @@ def _route_leg(a: tuple[float, float], b: tuple[float, float], origin: str, dest
     return leg, road
 
 
+def _route_leg_chain(pairs: list[tuple[str, tuple[float, float]]],
+                     stopovers: list[str] | None, *, from_label: str, to_label: str,
+                     mode: str, online: bool, per_km_round: float, rate: float,
+                     duration_factor: float = 1.0, detail: str = "") -> tuple[dict, dict]:
+    if len(pairs) == 2:
+        road = _road_route(pairs[0][1], pairs[1][1], pairs[0][0], pairs[1][0], online)
+    else:
+        road = _road_chain(pairs, online)
+    minutes = road["duration_minutes"] * duration_factor
+    cost = road["distance_km"] * per_km_round * rate
+    via: list[str] = []
+    for name in [*(stopovers or []), *(road.get("via") or [])]:
+        if name not in via:
+            via.append(name)
+    leg = _leg(
+        mode, from_label, to_label, duration_minutes=round(minutes),
+        distance_km=road["distance_km"], cost=cost,
+        cost_basis="round trip per person", via=via, detail=detail,
+    )
+    return leg, road
+
+
 def _maps_url(trip: TripRequest, travelmode: str) -> str:
     params = urllib.parse.urlencode({
         "api": 1,
@@ -583,7 +689,8 @@ def _overland_allowed(trip: TripRequest) -> bool:
 
 def _build_option(mode_id: str, label: str, summary: str, legs: list[dict],
                   *, per_person: bool, cost_basis: str, maps_url: str,
-                  note: str, source: str, icon: str) -> dict:
+                  note: str, source: str, icon: str,
+                  map_data: dict | None = None) -> dict:
     total_minutes = sum(int(leg["duration_minutes"]) for leg in legs)
     return {
         "id": mode_id,
@@ -602,6 +709,7 @@ def _build_option(mode_id: str, label: str, summary: str, legs: list[dict],
         "maps_url": maps_url,
         "note": note,
         "source": source,
+        "map": map_data,
     }
 
 
@@ -616,6 +724,20 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
     airport_label = airports.airport_label(trip.destination_iata)
     indian_trip = _overland_allowed(trip)
     has_road_data = bool(origin_coords and dest_coords)
+
+    stopover_places: list[str] = []
+    stopover_pairs: list[tuple[str, tuple[float, float]]] = []
+    for name in trip.stopovers or []:
+        coords = _geocode(name, online)
+        if coords:
+            stopover_places.append(name)
+            stopover_pairs.append((name, coords))
+    stopover_note = ", ".join(stopover_places)
+    road_chain_pairs: list[tuple[str, tuple[float, float]]] = []
+    if has_road_data:
+        road_chain_pairs = (
+            [(origin_name, origin_coords)] + stopover_pairs + [(dest_name, dest_coords)]
+        )
 
     options: list[dict] = []
 
@@ -632,16 +754,38 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
             if not railhead_coords:
                 railhead = None
 
+    transfer_pairs: list[tuple[str, tuple[float, float]]] = []
+    if (indian_trip and dest_airport_coords and has_road_data
+            and airport_label.lower() != dest_name.lower()):
+        transfer_pairs = (
+            [(airport_label, dest_airport_coords)] + stopover_pairs + [(dest_name, dest_coords)]
+        )
+    train_transfer_pairs: list[tuple[str, tuple[float, float]]] = []
+    if (indian_trip and railhead and railhead_coords and has_road_data
+            and _clean_place(railhead) != _clean_place(dest_name)
+            and _clean_place(railhead) != _clean_place(origin_name)):
+        train_transfer_pairs = (
+            [(railhead, railhead_coords)] + stopover_pairs + [(dest_name, dest_coords)]
+        )
+
+    def _segments(pairs):
+        return [(a, b, name_a, name_b) for (name_a, a), (name_b, b) in zip(pairs, pairs[1:])]
+
     prefetch: list[tuple] = []
-    if has_road_data:
-        prefetch.append((origin_coords, dest_coords, origin_name, dest_name))
-    if indian_trip and dest_airport_coords and has_road_data:
-        prefetch.append((dest_airport_coords, dest_coords, airport_label, dest_name))
-    if indian_trip and railhead and railhead_coords and origin_coords:
-        if _clean_place(railhead) != _clean_place(origin_name):
-            prefetch.append((origin_coords, railhead_coords, origin_name, railhead))
-        if _clean_place(railhead) != _clean_place(dest_name):
-            prefetch.append((railhead_coords, dest_coords, railhead, dest_name))
+    seen_segments: set[tuple] = set()
+    candidate_segments = (
+        _segments(road_chain_pairs) + _segments(transfer_pairs) + _segments(train_transfer_pairs)
+    )
+    if (indian_trip and railhead and railhead_coords and origin_coords
+            and _clean_place(railhead) != _clean_place(origin_name)):
+        candidate_segments.append((origin_coords, railhead_coords, origin_name, railhead))
+    for a, b, name_a, name_b in candidate_segments:
+        key = (round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), online)
+        if key in seen_segments:
+            continue
+        seen_segments.add(key)
+        prefetch.append((a, b, name_a, name_b))
+
     # Live train/bus lookups run alongside the road prefetch (only with keys).
     live_jobs: dict[str, object] = {}
     if online and indian_trip:
@@ -649,13 +793,13 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
             live_jobs["train"] = lambda: live_transport.train_lookup(
                 origin_name, railhead, trip.start_date
             )
-        if live_transport.upscrape_configured():
+        if config.live_bus_scraper() and live_transport.upscrape_configured():
             live_jobs["bus"] = lambda: live_transport.bus_lookup(
                 origin_name, dest_name, trip.start_date
             )
     live: dict = {}
     if prefetch or live_jobs:
-        with ThreadPoolExecutor(max_workers=min(6, len(prefetch) + len(live_jobs))) as pool:
+        with ThreadPoolExecutor(max_workers=min(8, len(prefetch) + len(live_jobs))) as pool:
             road_futures = [pool.submit(_road_route, *args, online) for args in prefetch]
             live_futures = {key: pool.submit(job) for key, job in live_jobs.items()}
             for future in road_futures:
@@ -679,13 +823,14 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
         detail="Fare estimate; live fare is used when available.",
     )
     flight_leg["flight_estimate"] = True
+    origin_airport_coords = _airport_coords(trip.origin_iata)
     transfer_legs: list[dict] = []
-    if indian_trip and has_road_data and airport_label.lower() != dest_name.lower():
-        a = dest_airport_coords or dest_coords
+    transfer_road: dict | None = None
+    if transfer_pairs:
         transfer_from = f"{airport_label} ({trip.destination_iata})"
         transfer_rates = _road_rates(transfer_from, dest_name)
-        leg, _road = _route_leg(
-            a, dest_coords, transfer_from, dest_name,
+        leg, transfer_road = _route_leg_chain(
+            transfer_pairs, stopover_places, from_label=transfer_from, to_label=dest_name,
             mode="transfer", online=online, per_km_round=transfer_rates["transfer"],
             rate=rate, duration_factor=1.15,
             detail=("Shared taxi or local bus on the hill road (hill shared-jeep estimate)."
@@ -700,15 +845,29 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
         "Flight fare is round trip for 1 adult. Road transfer is a shared-taxi/bus estimate; "
         "a private taxi costs more. Verify fares before booking."
     )
+    flight_map_points: list[tuple[float, float]] = []
+    if origin_airport_coords and dest_airport_coords:
+        flight_map_points = [origin_airport_coords, dest_airport_coords]
+    if transfer_road:
+        flight_map_points.extend(
+            (float(point[0]), float(point[1])) for point in transfer_road.get("points") or []
+        )
+    flight_map = _map_payload(flight_map_points, [
+        _map_marker(f"{origin_name} ({trip.origin_iata})", origin_airport_coords, "origin"),
+        _map_marker(f"{airport_label} ({trip.destination_iata})", dest_airport_coords, "airport"),
+        *[_map_marker(name, coords, "stop") for name, coords in stopover_pairs],
+        _map_marker(dest_name, dest_coords, "destination"),
+    ])
     options.append(_build_option(
         "flight", "Flight + road transfer",
         f"Fly {origin_name} → {airport_label}" + (
-            f", then road transfer to {dest_name}" if transfer_legs else ""
+            f", then road transfer{' via ' + stopover_note if stopover_note else ''} to {dest_name}"
+            if transfer_legs else ""
         ),
         [flight_leg, *transfer_legs], per_person=True,
         cost_basis="round trip per person",
         maps_url=_maps_url(trip, "driving"), note=flight_note,
-        source="estimate", icon=_MODE_ICONS["flight"],
+        source="estimate", icon=_MODE_ICONS["flight"], map_data=flight_map,
     ))
 
     if not indian_trip:
@@ -719,7 +878,8 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
         if railhead and railhead_coords:
             if _clean_place(railhead) == _clean_place(origin_name):
                 railhead_road = {
-                    "distance_km": 0, "duration_minutes": 0, "via": [], "source": "estimate",
+                    "distance_km": 0, "duration_minutes": 0, "via": [],
+                    "points": [], "source": "estimate",
                 }
             else:
                 _tmp, railhead_road = _route_leg(
@@ -737,10 +897,11 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
                 detail="Sleeper class; AC 3-tier costs about 2.5x.",
             )
             legs = [train_leg]
-            if _clean_place(railhead) != _clean_place(dest_name):
+            train_transfer_road: dict | None = None
+            if train_transfer_pairs:
                 transfer_rates = _road_rates(railhead, dest_name)
-                leg, _road = _route_leg(
-                    railhead_coords, dest_coords, railhead, dest_name,
+                leg, train_transfer_road = _route_leg_chain(
+                    train_transfer_pairs, stopover_places, from_label=railhead, to_label=dest_name,
                     mode="bus", online=online,
                     per_km_round=transfer_rates["transfer"], rate=rate,
                     duration_factor=1.15,
@@ -752,10 +913,32 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
                 )
                 leg["cost_basis"] = "round trip, shared taxi/bus"
                 legs.append(leg)
+            train_map_points = [
+                (float(point[0]), float(point[1])) for point in railhead_road.get("points") or []
+            ]
+            if train_transfer_road:
+                train_map_points.extend(
+                    (float(point[0]), float(point[1]))
+                    for point in train_transfer_road.get("points") or []
+                )
+            train_map = _map_payload(train_map_points, [
+                _map_marker(origin_name, origin_coords, "origin"),
+                _map_marker(f"{railhead} railway station", railhead_coords, "railhead"),
+                *[_map_marker(name, coords, "stop") for name, coords in stopover_pairs],
+                _map_marker(dest_name, dest_coords, "destination"),
+                *_via_markers(
+                    railhead_road.get("via"),
+                    {origin_name, dest_name, railhead, *stopover_places},
+                ),
+                *_via_markers(
+                    (train_transfer_road or {}).get("via"),
+                    {origin_name, dest_name, railhead, *stopover_places},
+                ),
+            ])
             options.append(_build_option(
                 "train", "Train + road transfer",
                 f"Train {origin_name} → {railhead}" + (
-                    f", then road transfer to {dest_name}"
+                    f", then road transfer{' via ' + stopover_note if stopover_note else ''} to {dest_name}"
                     if _clean_place(railhead) != _clean_place(dest_name) else ""
                 ),
                 legs, per_person=True, cost_basis="round trip per person",
@@ -764,14 +947,14 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
                     "Nearest useful railhead is used. Rail distance and train time are estimates; "
                     "check IRCTC for exact trains and fares."
                 ),
-                source="estimate", icon=_MODE_ICONS["train"],
+                source="estimate", icon=_MODE_ICONS["train"], map_data=train_map,
             ))
 
         # ---- Bus (direct road route) ------------------------------------- #
         bus_rates = _road_rates(origin_name, dest_name)
         is_hill = bus_rates["region"] == "hills"
-        bus_leg, _road = _route_leg(
-            origin_coords, dest_coords, origin_name, dest_name,
+        bus_leg, bus_road = _route_leg_chain(
+            road_chain_pairs, stopover_places, from_label=origin_name, to_label=dest_name,
             mode="bus", online=online, per_km_round=bus_rates["bus"], rate=rate,
             duration_factor=1.20,
             detail=(
@@ -782,9 +965,17 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
                 "AC range); overnight services on long routes."
             ),
         )
+        bus_map = _map_payload(bus_road.get("points"), [
+            _map_marker(origin_name, origin_coords, "origin"),
+            *[_map_marker(name, coords, "stop") for name, coords in stopover_pairs],
+            _map_marker(dest_name, dest_coords, "destination"),
+            *_via_markers(bus_road.get("via"), {origin_name, dest_name, *stopover_places}),
+        ])
         options.append(_build_option(
             "bus", "Bus (road)",
-            f"Bus {origin_name} → {dest_name}",
+            f"Bus {origin_name} → {dest_name}" + (
+                f" via {stopover_note}" if stopover_note else ""
+            ),
             [bus_leg], per_person=True, cost_basis="round trip per person",
             maps_url=_maps_url(trip, "driving"),
             note=(
@@ -793,12 +984,12 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
                 + ("Hill-area bus estimate used when no live bus is found." if is_hill
                    else "Plain-area bus estimate used when no live bus is found.")
             ),
-            source="estimate", icon=_MODE_ICONS["bus"],
+            source="estimate", icon=_MODE_ICONS["bus"], map_data=bus_map,
         ))
 
         # ---- Private cab (whole vehicle) --------------------------------- #
-        cab_leg, _road = _route_leg(
-            origin_coords, dest_coords, origin_name, dest_name,
+        cab_leg, cab_road = _route_leg_chain(
+            road_chain_pairs, stopover_places, from_label=origin_name, to_label=dest_name,
             mode="cab", online=online, per_km_round=bus_rates["cab"], rate=rate,
             duration_factor=1.05,
             detail=(
@@ -811,9 +1002,17 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
             ),
         )
         cab_leg["cost_basis"] = "whole cab, round trip (up to 4 people)"
+        cab_map = _map_payload(cab_road.get("points"), [
+            _map_marker(origin_name, origin_coords, "origin"),
+            *[_map_marker(name, coords, "stop") for name, coords in stopover_pairs],
+            _map_marker(dest_name, dest_coords, "destination"),
+            *_via_markers(cab_road.get("via"), {origin_name, dest_name, *stopover_places}),
+        ])
         options.append(_build_option(
             "cab", "Private cab / taxi",
-            f"Taxi {origin_name} → {dest_name} (door to door)",
+            f"Taxi {origin_name} → {dest_name}" + (
+                f" via {stopover_note}" if stopover_note else ""
+            ) + " (door to door)",
             [cab_leg], per_person=False, cost_basis="whole cab, round trip (up to 4 people)",
             maps_url=_maps_url(trip, "driving"),
             note=(
@@ -821,7 +1020,7 @@ def _build_transport_options(trip: TripRequest, online: bool) -> list[dict]:
                 + ("Hill-area taxi estimate used when no live taxi fare is available." if is_hill
                    else "Plain-area taxi estimate used when no live taxi fare is available.")
             ),
-            source="estimate", icon=_MODE_ICONS["cab"],
+            source="estimate", icon=_MODE_ICONS["cab"], map_data=cab_map,
         ))
 
     if indian_trip:
@@ -851,8 +1050,9 @@ def _apply_live_train(option: dict, live: dict, rate: float) -> dict:
             continue
         if one_way > 0:
             leg["cost"] = round(one_way * 2 * rate)
-            leg["cost_basis"] = "round trip per person (2 × one-way)"
+            leg["cost_basis"] = "round trip per person (2 × outbound one-way; return estimated)"
         leg["live"] = True
+        leg["return_estimated"] = True
         leg["train_number"] = live.get("train_number")
         leg["class_code"] = live.get("class_code")
         if avail_text:
@@ -872,13 +1072,15 @@ def _apply_live_train(option: dict, live: dict, rate: float) -> dict:
     option["source"] = "live train + OSM roads"
     if avail_text:
         option["note"] = (
-            "Live fare and seat availability from RailCore for the outbound journey date. "
-            "Round trip is shown as 2 × one-way. Verify on IRCTC before booking."
+            "Live fare and seat availability from RailCore are for the outbound journey date only. "
+            "The return leg is estimated from the outbound fare (2 × one-way) and is not checked. "
+            "Verify on IRCTC before booking."
         )
     else:
         option["note"] = (
-            "Live fare from RailCore for the outbound journey date; seat availability needs "
-            "the RailCore Starter plan. Round trip is shown as 2 × one-way. Verify on IRCTC before booking."
+            "Live fare from RailCore is for the outbound journey date; seat availability needs "
+            "the RailCore Starter plan. The return leg is estimated from the outbound fare "
+            "(2 × one-way) and is not checked. Verify on IRCTC before booking."
         )
     return option
 
@@ -894,8 +1096,9 @@ def _apply_live_bus(option: dict, live: dict, rate: float) -> dict:
             continue
         if price > 0:
             leg["cost"] = round(price * 2 * rate)
-            leg["cost_basis"] = "round trip per person (2 × one-way)"
+            leg["cost_basis"] = "round trip per person (2 × outbound one-way; return estimated)"
         leg["live"] = True
+        leg["return_estimated"] = True
         minutes = int(live.get("duration_minutes") or 0)
         if minutes > 0:
             leg["duration_minutes"] = minutes
@@ -915,7 +1118,8 @@ def _apply_live_bus(option: dict, live: dict, rate: float) -> dict:
     option["source"] = "live bus + OSM roads"
     option["note"] = (
         f"Cheapest of {live.get('trips_found', 1)} MakeMyTrip buses found for the outbound date "
-        "(via UpScrape). Live one-way fare per seat; round trip is shown as 2 × one-way. "
+        "(via UpScrape). Live one-way fare per seat; the return leg is estimated from the "
+        "outbound fare (2 × one-way) and seats are shown for the outbound bus only. "
         "Seats change fast; verify on redBus before booking."
     )
     return option
@@ -1129,7 +1333,8 @@ def transport_markdown(options: list[dict] | None, currency: str) -> str:
         lines.append(
             "- Road distance, drive time and towns on the way come from OpenStreetMap routing; "
             "live fares/availability come from RailCore (train) and MakeMyTrip via UpScrape (bus) "
-            "for the outbound date. Other costs are estimates; verify before booking."
+            "for the outbound date only. Return legs are estimated from the outbound fare "
+            "(2 × one-way) and are not checked. Other costs are estimates; verify before booking."
         )
     else:
         lines.append(

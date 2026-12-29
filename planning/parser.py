@@ -278,6 +278,7 @@ class TripRequest(BaseModel):
     currency: str = Field(min_length=3, max_length=3)
     start_date: str
     end_date: str
+    stopovers: list[str] = Field(default_factory=list)
     raw_query: str = ""
 
 
@@ -364,6 +365,94 @@ def _place_name(text: str | None) -> str | None:
         return None
     _iata, place = airports.resolve_place(text)
     return place
+
+
+def _resolve_stop_part(text: str) -> tuple[str, str] | None:
+    part = " ".join(text.lower().split()).strip(" .,")
+    if len(part) < 2:
+        return None
+    code = airports.resolve_location_to_iata(part)
+    if not code:
+        return None
+    _iata, place = airports.resolve_place(part)
+    return code, place or airports.airport_label(code)
+
+
+_STOP_SEPARATOR_RE = re.compile(r"\s+(?:and|&|then|to)\s+|\s*,\s*", re.IGNORECASE)
+
+
+def _parse_stop_chain(stops_text: str) -> list[str]:
+    """Split a stop chain such as 'Rishikesh and Mussoorie' or 'Mussoorie via Rishikesh'."""
+    text = " ".join((stops_text or "").lower().split())
+    if not text:
+        return []
+    if re.search(r"\bvia\b", text):
+        dest_text, via_text = re.split(r"\bvia\b", text, maxsplit=1)
+        via_parts = [part for part in _STOP_SEPARATOR_RE.split(via_text.strip()) if part.strip()]
+        dest_parts = [part for part in _STOP_SEPARATOR_RE.split(dest_text.strip()) if part.strip()]
+        return [*via_parts, *dest_parts]
+    return [part for part in _STOP_SEPARATOR_RE.split(text) if part.strip()]
+
+
+def _resolve_multi_route(
+    query: str,
+) -> tuple[str | None, str | None, str | None, list[str]] | None:
+    """Resolve a 2-stop route such as 'Delhi -> Rishikesh -> Mussoorie'.
+
+    Returns ``(origin_iata, destination_iata, destination_place, stopovers)``
+    where ``stopovers`` are the places visited before the final destination.
+    """
+    normalized = re.sub(r"\s*(?:->|→|=>|–>)\s*", " to ", query or "")
+    normalized = " ".join(normalized.lower().split())
+    end_words = (
+        r"(?=\s+(?:on|for|under|below|within|budget|including|with|in|at|by|"
+        r"starting|start|beginning|departing|leaving|during|next|this|coming|"
+        r"tomorrow|today)\b|[.,!?]|$)"
+    )
+    origin_text = None
+    stops_text = None
+    match = re.search(
+        rf"\bfrom\s+([a-z0-9 .]+?)\s+to\s+([a-z0-9 .&,]+?){end_words}",
+        normalized,
+    )
+    if match:
+        origin_text, stops_text = match.group(1), match.group(2)
+    else:
+        match = re.search(rf"\bto\s+([a-z0-9 .&,]+?){end_words}", normalized)
+        if match:
+            stops_text = match.group(1)
+    if not stops_text:
+        return None
+    parts = _parse_stop_chain(stops_text)
+    if len(parts) < 2:
+        return None
+    resolved: list[tuple[str, str, str]] = []
+    for part in parts:
+        item = _resolve_stop_part(part)
+        if item is None:
+            return None
+        resolved.append((part, item[0], item[1]))
+
+    origin_iata = airports.resolve_location_to_iata(origin_text) if origin_text else None
+    if origin_iata is None:
+        stop_codes = {item[1] for item in resolved}
+        stop_parts = {item[0] for item in resolved}
+        for _pos, alias in airports.find_location_mentions(normalized):
+            if alias in stop_parts:
+                continue
+            code = airports.resolve_location_to_iata(alias)
+            if code and code not in stop_codes:
+                origin_iata = code
+                break
+
+    destination_iata, destination_place = resolved[-1][1], resolved[-1][2]
+    stopovers = [item[2] for item in resolved[:-1]]
+    stopovers = [name for name in stopovers if name.lower() != destination_place.lower()]
+    if origin_iata and origin_iata == destination_iata and stopovers:
+        # The final stop shares the origin airport; still a valid multi-stop request
+        # only when an earlier stop is somewhere else. Otherwise treat as same place.
+        pass
+    return origin_iata, destination_iata, destination_place, stopovers
 
 
 def _resolve_route(query: str) -> tuple[str | None, str | None, str | None]:
@@ -455,7 +544,12 @@ def parse_request(message: str, *, today: date | None = None) -> TripRequest:
     base_day = today or date.today()
     explicit_start, content_query = parse_start_date(query, base_day)
 
-    origin_iata, destination_iata, destination_place = _resolve_route(content_query)
+    multi_route = _resolve_multi_route(content_query)
+    if multi_route:
+        origin_iata, destination_iata, destination_place, stopovers = multi_route
+    else:
+        origin_iata, destination_iata, destination_place = _resolve_route(content_query)
+        stopovers = []
     if not destination_iata:
         raise ParseError(
             "I could not find a destination in your request. "
@@ -498,5 +592,6 @@ def parse_request(message: str, *, today: date | None = None) -> TripRequest:
         currency=currency,
         start_date=start.isoformat(),
         end_date=end.isoformat(),
+        stopovers=stopovers,
         raw_query=query,
     )

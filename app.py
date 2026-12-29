@@ -55,6 +55,7 @@ class ResumeRequest(BaseModel):
     action: Literal["approve", "cheaper", "modify", "recheck"] = "approve"
     flight_id: str | None = Field(default=None, max_length=80)
     hotel_id: str | None = Field(default=None, max_length=80)
+    transport_id: str | None = Field(default=None, max_length=40)
     budget: float | None = Field(default=None, gt=0, le=100_000_000)
 
 
@@ -134,6 +135,7 @@ def resume_travel(thread_id: str, request_data: ResumeRequest):
         "action": request_data.action,
         "flight_id": request_data.flight_id,
         "hotel_id": request_data.hotel_id,
+        "transport_id": request_data.transport_id,
         "budget": request_data.budget,
     }
     try:

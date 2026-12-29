@@ -51,6 +51,7 @@ class TravelState(TypedDict, total=False):
     transport_options: list[dict[str, Any]]
     selected_flight: dict[str, Any] | None
     selected_hotel: dict[str, Any] | None
+    selected_transport: dict[str, Any] | None
     max_flight_price: float | None
     max_hotel_price: float | None
     budget_iterations: int
@@ -85,6 +86,46 @@ def _event(agent: str, status: str, detail: str, *, started_at: float | None = N
 
 def _money(amount: float, currency: str) -> str:
     return budget_rules.format_money(amount, currency)
+
+
+def _choose_transport(
+    transports: list[dict[str, Any]] | None,
+    flight: dict[str, Any] | None,
+    hotel: dict[str, Any] | None,
+    budget: float,
+    *,
+    preferred_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Pick the transport mode used by the budget critic.
+
+    An explicit user choice wins. Otherwise the flight is used when flight +
+    hotel fits the budget; when it does not, the cheapest mode that fits with
+    the hotel is chosen (for example a bus or train), falling back to the
+    cheapest transport option.
+    """
+    if not transports:
+        return None
+    options = finalize_transport_options(transports, flight)
+    if not options:
+        return None
+    if preferred_id:
+        for option in options:
+            if option.get("id") == preferred_id or option.get("mode") == preferred_id:
+                return option
+    hotel_cost = float(hotel["total_price"]) if hotel else 0.0
+    flight_cost = float(flight["price"]) if flight else 0.0
+    flight_option = next((o for o in options if o.get("mode") == "flight"), None)
+    if flight is not None and flight_option is not None and flight_cost + hotel_cost <= float(budget):
+        return flight_option
+    if flight is None and hotel is not None and hotel_cost <= float(budget):
+        return options[0]
+    viable = [
+        option for option in options
+        if float(option.get("total_cost") or 0) + hotel_cost <= float(budget)
+    ]
+    if viable:
+        return min(viable, key=lambda option: float(option.get("total_cost") or 0))
+    return options[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -201,26 +242,30 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
         trip = TripRequest(**state["trip"])
         flights = state.get("flight_options") or []
         hotels = state.get("hotel_options") or []
+        transports = state.get("transport_options") or []
         approved = bool(state.get("approved"))
 
-        if approved and state.get("selected_flight") and state.get("selected_hotel"):
-            flight, hotel = state["selected_flight"], state["selected_hotel"]
-            picked_from = "selected"
-        elif approved and (state.get("selected_flight") or state.get("selected_hotel")):
+        if approved and (state.get("selected_flight") or state.get("selected_hotel")):
             flight, hotel = state.get("selected_flight"), state.get("selected_hotel")
             picked_from = "selected"
         else:
             flight, hotel = budget_rules.recommended_pair(flights, hotels)
             picked_from = "recommended"
 
+        selected_transport = state.get("selected_transport") if approved else None
+        preferred_transport_id = (selected_transport or {}).get("id") if selected_transport else None
+        transport = _choose_transport(
+            transports, flight, hotel, trip.budget, preferred_id=preferred_transport_id
+        )
         report = budget_rules.evaluate(
-            flight, hotel, trip.budget, trip.currency, iteration=iteration
+            flight, hotel, trip.budget, trip.currency,
+            transport=transport, iteration=iteration,
         )
         event = _event(
             "budget_critic", report.verdict, report.message,
             started_at=t0, finished_at=time.time(), iteration=iteration,
             verdict=report.verdict, total=report.total, budget=report.budget,
-            picked_from=picked_from,
+            picked_from=picked_from, transport_mode=report.transport_mode,
         )
         return {"budget_report": report.to_dict(), "events": [event]}
 
@@ -231,9 +276,11 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
         iteration = state.get("budget_iterations", 0) + 1
         flight_cost = float(report.get("flight_cost") or 0.0)
         hotel_cost = float(report.get("hotel_cost") or 0.0)
+        transport_mode = str(report.get("transport_mode") or "")
         prev_flight = state.get("max_flight_price")
         prev_hotel = state.get("max_hotel_price")
-        new_flight = round(flight_cost * 0.75) if flight_cost > 0 else prev_flight
+        flight_in_use = transport_mode in ("", "flight")
+        new_flight = round(flight_cost * 0.75) if flight_in_use and flight_cost > 0 else prev_flight
         new_hotel = round(hotel_cost * 0.75) if hotel_cost > 0 else prev_hotel
         if new_flight is not None:
             new_flight = max(new_flight, 1)
@@ -252,6 +299,7 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
             "approved": False,
             "selected_flight": None,
             "selected_hotel": None,
+            "selected_transport": None,
             "approval_decision": None,
             "events": [_event(
                 "tighten", "retry", detail, started_at=t0, finished_at=time.time(),
@@ -272,7 +320,7 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
             iterations >= config.max_budget_retries() or loops >= config.max_total_loops()
         )
         if verdict == "comfortable":
-            message = "These options fit your budget. Pick a flight and hotel, then approve to build the itinerary."
+            message = "These options fit your budget. Pick a transport mode, flight and hotel, then approve to build the itinerary."
         elif verdict == "tight":
             message = "These options are close to your budget limit. Review them before approving."
         elif verdict == "unavailable":
@@ -288,6 +336,17 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
         recommended_flight = flights[0] if flights else None
         recommended_hotel = hotels[0] if hotels else None
         transports = finalize_transport_options(state.get("transport_options") or [], recommended_flight)
+        report_mode = str(report.get("transport_mode") or "")
+        recommended_transport = next(
+            (o for o in transports if o.get("mode") == report_mode), None
+        ) if report_mode else None
+        if recommended_transport is None:
+            recommended_transport = _choose_transport(
+                state.get("transport_options") or [],
+                recommended_flight, recommended_hotel, float(trip.get("budget") or 0),
+            )
+        if recommended_transport is None and transports:
+            recommended_transport = transports[0]
         payload = {
             "type": "approval_request",
             "message": message,
@@ -299,6 +358,7 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
             "recommended": {
                 "flight_id": recommended_flight["id"] if recommended_flight else None,
                 "hotel_id": recommended_hotel["id"] if recommended_hotel else None,
+                "transport_id": recommended_transport["id"] if recommended_transport else None,
             },
             "iteration": iterations,
             "cap_reached": cap_reached,
@@ -332,22 +392,38 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
                     return option
             return options[0] if options else None
 
+        def _pick_transport(options: list[dict], wanted: Any) -> dict | None:
+            for option in options:
+                if option.get("id") == wanted or option.get("mode") == wanted:
+                    return option
+            return options[0] if options else None
+
         if action == "approve":
             flight = _pick(flights, decision.get("flight_id"))
             hotel = _pick(hotels, decision.get("hotel_id"))
+            final_transports = finalize_transport_options(
+                state.get("transport_options") or [], flight
+            )
+            transport = _pick_transport(final_transports, decision.get("transport_id"))
+            detail = (
+                f"Approved {flight.get('airline') if flight else 'no flight'} + "
+                f"{hotel.get('name') if hotel else 'no hotel'}"
+            )
+            if transport:
+                detail += f" · transport {transport.get('label') or transport.get('mode')}"
             updates: dict[str, Any] = {
                 "selected_flight": flight,
                 "selected_hotel": hotel,
+                "selected_transport": transport,
                 "approved": True,
                 "approval_decision": {
                     "action": "approve",
                     "flight_id": flight["id"] if flight else None,
                     "hotel_id": hotel["id"] if hotel else None,
+                    "transport_id": transport["id"] if transport else None,
                 },
                 "events": [_event(
-                    "human_review", "approved",
-                    f"Approved {flight.get('airline') if flight else 'no flight'} + "
-                    f"{hotel.get('name') if hotel else 'no hotel'}",
+                    "human_review", "approved", detail,
                     started_at=t0, finished_at=time.time(), iteration=iterations,
                 )],
             }
@@ -360,6 +436,7 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
             return {
                 "trip": new_trip,
                 "approved": False,
+                "selected_transport": None,
                 "budget_iterations": 0,
                 "max_flight_price": None,
                 "max_hotel_price": None,
@@ -376,6 +453,7 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
             detail += f" (new budget {_money(new_trip['budget'], currency)})"
         updates = {
             "approved": False,
+            "selected_transport": None,
             "approval_decision": {"action": "cheaper"},
             "events": [_event(
                 "human_review", "modify", detail,
@@ -610,6 +688,7 @@ def _result_payload(values: dict[str, Any], thread_id: str) -> dict[str, Any]:
         "budget_report": values.get("budget_report"),
         "selected_flight": values.get("selected_flight"),
         "selected_hotel": values.get("selected_hotel"),
+        "selected_transport": values.get("selected_transport"),
         "flight_options": values.get("flight_options") or [],
         "hotel_options": values.get("hotel_options") or [],
         "transport_options": transport_payload,
@@ -658,6 +737,7 @@ def run_travel_agent(user_input: str, thread_id: str | None = None, *, graph=Non
         "budget_iterations": 0,
         "total_loops": 0,
         "approved": False,
+        "selected_transport": None,
         "status": "planning",
         "max_flight_price": None,
         "max_hotel_price": None,

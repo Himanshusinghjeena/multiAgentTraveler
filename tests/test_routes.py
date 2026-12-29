@@ -158,3 +158,64 @@ def test_graph_runs_transport_agent_and_answer_has_how_to_reach():
     # The selected flight's live fare is used inside the flight option.
     flight_option = next(o for o in final["transport_options"] if o["mode"] == "flight")
     assert flight_option["legs"][0]["cost"] == final["selected_flight"]["price"]
+
+
+def test_transport_options_include_map_points_and_markers():
+    options = routes.search_transport(_munsiyari_trip(), online=False)
+    for option in options:
+        assert option["map"], option["mode"]
+        assert len(option["map"]["points"]) >= 2
+        names = [marker["name"] for marker in option["map"]["markers"]]
+        assert any("Delhi" in name for name in names), option["mode"]
+        assert any("Munsiyari" in name for name in names), option["mode"]
+    bus = next(o for o in options if o["mode"] == "bus")
+    kinds = {marker["kind"] for marker in bus["map"]["markers"]}
+    assert {"origin", "destination", "town"} <= kinds
+
+
+def test_osrm_geometry_is_returned_as_lat_lon_map_points(monkeypatch):
+    routes._ROAD_CACHE.clear()
+    payload = {"routes": [{
+        "distance": 200_000, "duration": 10_000,
+        "geometry": {"coordinates": [[77.2, 28.6], [77.3, 28.7], [77.4, 28.8]]},
+    }]}
+    monkeypatch.setattr(routes, "_http_get_json", lambda url: payload)
+    road = routes._road_route((28.6, 77.2), (28.8, 77.4), "Delhi", "Agra", True)
+    assert road["source"] == "osrm"
+    assert road["points"][0] == [28.6, 77.2]
+    assert road["points"][-1] == [28.8, 77.4]
+    routes._ROAD_CACHE.clear()
+
+
+def test_multi_stop_route_passes_through_stopover():
+    trip = parse_request("5-day trip from Delhi to Rishikesh and Mussoorie under ₹40,000")
+    assert trip.stopovers == ["Rishikesh"]
+    assert trip.destination_city == "Mussoorie"
+    options = routes.search_transport(trip, online=False)
+    bus = next(o for o in options if o["mode"] == "bus")
+    assert "Rishikesh" in bus["legs"][0]["via"]
+    assert "Rishikesh" in bus["summary"]
+    marker_names = [marker["name"] for marker in bus["map"]["markers"]]
+    assert "Rishikesh" in marker_names and "Mussoorie" in marker_names
+    text = routes.transport_markdown(routes.finalize_transport_options(options, None), trip.currency)
+    assert "Rishikesh" in text
+
+
+def test_multi_stop_graph_answer_mentions_both_stops():
+    graph = backend.build_graph(
+        transport_search=lambda trip: routes.search_transport(trip, online=False),
+        llm_factory=lambda: None,
+        checkpointer=MemorySaver(),
+    )
+    result = backend.run_travel_agent(
+        "5-day trip from Delhi to Rishikesh and Mussoorie under ₹40,000", graph=graph
+    )
+    assert result["status"] == "awaiting_approval"
+    assert result["trip"]["stopovers"] == ["Rishikesh"]
+    final = backend.resume_travel_agent(
+        result["thread_id"], {"action": "approve"}, graph=graph
+    )
+    assert final["status"] == "completed"
+    answer = final["answer"]
+    assert "Rishikesh" in answer and "Mussoorie" in answer
+    assert "Day 1" in answer and "Day 5" in answer

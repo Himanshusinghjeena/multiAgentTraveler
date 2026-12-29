@@ -84,3 +84,29 @@ def test_evaluation_is_deterministic():
     a = evaluate(make_flight(40_000), make_hotel(30_000), 100_000, "INR")
     b = evaluate(make_flight(40_000), make_hotel(30_000), 100_000, "INR")
     assert a.to_dict() == b.to_dict()
+
+
+def test_non_flight_transport_replaces_flight_in_total():
+    transport = {
+        "mode": "bus", "label": "Bus (road)", "total_cost": 1_200,
+        "legs": [{"mode": "bus", "cost": 1_200}],
+    }
+    report = evaluate(make_flight(9_000), make_hotel(5_000), 10_000, "INR", transport=transport)
+    assert report.transport_mode == "bus"
+    assert report.transport_cost == 1_200
+    assert report.flight_cost == 0
+    assert report.total == 6_200
+    assert report.verdict == "comfortable"
+    assert report.missing == []
+
+
+def test_flight_transport_adds_only_road_transfer_on_top_of_flight():
+    transport = {
+        "mode": "flight", "label": "Flight + road transfer", "total_cost": 9_500,
+        "legs": [{"mode": "flight", "cost": 9_000}, {"mode": "bus", "cost": 500}],
+    }
+    report = evaluate(make_flight(9_000), make_hotel(5_000), 20_000, "INR", transport=transport)
+    assert report.transport_mode == "flight"
+    assert report.flight_cost == 9_000
+    assert report.transport_cost == 500
+    assert report.total == 14_500

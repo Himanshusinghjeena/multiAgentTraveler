@@ -61,11 +61,14 @@ def max_total_loops() -> int:
 
 
 def mock_latency_ms() -> int:
-    """Simulated provider latency for the offline estimate providers."""
+    """Simulated provider latency for the offline estimate providers.
+
+    Off by default. Tests inject a delay to prove the parallel overlap.
+    """
     try:
-        return max(0, int(os.getenv("MOCK_LATENCY_MS", "600")))
+        return max(0, int(os.getenv("MOCK_LATENCY_MS", "0")))
     except ValueError:
-        return 600
+        return 0
 
 
 def groq_api_key() -> str:
@@ -97,6 +100,15 @@ def railcore_key() -> str:
 def upscrape_key() -> str:
     """UpScrape key for live MakeMyTrip bus fares and seat availability."""
     return os.getenv("UPSCRAPE_API_KEY", "").strip()
+
+
+def live_bus_scraper() -> bool:
+    """Enable the experimental UpScrape/MakeMyTrip bus scraper (off by default).
+
+    The deterministic hill/plain per-km estimate is the primary bus engine.
+    Set ``LIVE_BUS_SCRAPER=1`` to try the paid third-party scraper instead.
+    """
+    return os.getenv("LIVE_BUS_SCRAPER", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def route_lookup_online() -> bool:

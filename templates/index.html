@@ -7,6 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -100,6 +101,10 @@
 
             <div class="transport-section">
                 <h3>How to reach <span class="h3-sub">all modes, round trip</span></h3>
+                <div id="routeMapWrap" class="route-map-wrap hidden">
+                    <div id="routeMap" class="route-map"></div>
+                    <p id="routeMapNote" class="meta map-note"></p>
+                </div>
                 <div id="transportOptions" class="transport-list"></div>
             </div>
 
@@ -145,11 +150,12 @@
     </main>
 
     <footer>
-        FastAPI · LangGraph · Groq · SerpApi · RailCore · UpScrape · SQLite
+        FastAPI · LangGraph · Groq · SerpApi · RailCore · Leaflet/OSM · SQLite
     </footer>
 
-    <!-- Markdown renderer (optional: the app falls back to plain text if offline) -->
+    <!-- Markdown renderer + map (optional: the app still works if offline) -->
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="/static/app.js"></script>
 </body>
 </html>

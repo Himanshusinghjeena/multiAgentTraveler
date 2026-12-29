@@ -1,0 +1,23 @@
+# Render Blueprint: free demo-mode Docker web service.
+# Dashboard -> New -> Blueprint -> pick this repo. Add optional API keys in
+# the Render dashboard (GROQ_API_KEY, SERPAPI_KEY, RAILCORE_KEY).
+services:
+  - type: web
+    name: tripmate-pro
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: MOCK_LATENCY_MS
+        value: "0"
+      - key: ROUTE_LOOKUP_ONLINE
+        value: "1"
+      - key: LIVE_BUS_SCRAPER
+        value: "0"
+      - key: TRIPMATE_DATA_DIR
+        value: /tmp/tripmate-data
+      - key: DEFAULT_ORIGIN_IATA
+        value: DEL
+      - key: DEFAULT_CURRENCY
+        value: INR

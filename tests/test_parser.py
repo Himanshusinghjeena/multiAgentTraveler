@@ -295,3 +295,27 @@ def test_date_phrase_is_removed_before_route_lookup():
     start, cleaned = parse_start_date("trip to manali starting next Friday under 20000", date(2026, 12, 28))
     assert start == date(2027, 1, 1)
     assert cleaned == "trip to manali under 20000"
+
+
+def test_multi_stop_routes_parse_in_visit_order():
+    cases = {
+        "Plan a 5-day trip from Delhi to Rishikesh and Mussoorie under ₹20,000":
+            ("DEL", "DED", "Mussoorie", ["Rishikesh"]),
+        "5 day Delhi -> Rishikesh -> Mussoorie trip under ₹20,000":
+            ("DEL", "DED", "Mussoorie", ["Rishikesh"]),
+        "Plan a 5-day trip from Delhi to Mussoorie via Rishikesh under ₹20,000":
+            ("DEL", "DED", "Mussoorie", ["Rishikesh"]),
+        "4 day trip from Delhi to Rishikesh & Mussoorie under ₹20,000":
+            ("DEL", "DED", "Mussoorie", ["Rishikesh"]),
+    }
+    for query, (origin, iata, city, stopovers) in cases.items():
+        trip = parse_request(query)
+        assert (trip.origin_iata, trip.destination_iata, trip.destination_city, trip.stopovers) == (
+            origin, iata, city, stopovers
+        ), query
+
+
+def test_single_stop_requests_have_no_stopovers():
+    trip = parse_request("Plan a 5-day trip from Delhi to Manali under ₹20,000")
+    assert trip.stopovers == []
+    assert trip.destination_city == "Manali"

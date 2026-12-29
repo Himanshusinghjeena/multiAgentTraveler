@@ -131,6 +131,7 @@ def test_bus_lookup_normalizes_new_delhi(monkeypatch):
 def test_transport_options_get_live_train_and_bus_data(monkeypatch):
     monkeypatch.setenv("RAILCORE_KEY", "test-key")
     monkeypatch.setenv("UPSCRAPE_API_KEY", "test-key")
+    monkeypatch.setenv("LIVE_BUS_SCRAPER", "1")
     monkeypatch.setattr(
         routes, "_road_route",
         lambda a, b, origin, dest, online: routes._haversine_route(a, b, origin, dest),
@@ -153,22 +154,28 @@ def test_transport_options_get_live_train_and_bus_data(monkeypatch):
     train = next(o for o in options if o["mode"] == "train")
     train_leg = train["legs"][0]
     assert train_leg["live"] is True
+    assert train_leg["return_estimated"] is True
+    assert "return estimated" in train_leg["cost_basis"]
     assert train_leg["cost"] == 900  # 2 x 450 one way
     assert train_leg["availability"] == "AVAILABLE-4"
     assert "Train 12040 (Sleeper)" in train_leg["detail"]
     assert "AVAILABLE-4" in train_leg["detail"]
     assert train["source"] == "live train + OSM roads"
+    assert "return leg is estimated" in train["note"]
     assert train["total_cost"] == 900 + sum(leg["cost"] for leg in train["legs"][1:])
 
     bus = next(o for o in options if o["mode"] == "bus")
     bus_leg = bus["legs"][0]
     assert bus_leg["live"] is True
+    assert bus_leg["return_estimated"] is True
+    assert "return estimated" in bus_leg["cost_basis"]
     assert bus_leg["cost"] == 2398  # 2 x 1199 one way
     assert bus_leg["availability"] == "12 seats left"
     assert bus_leg["duration_minutes"] == 255
     assert "Tushar Travels" in bus_leg["detail"]
     assert "23:00" in bus_leg["detail"]
     assert bus["source"] == "live bus + OSM roads"
+    assert "return leg is estimated" in bus["note"]
 
     text = routes.transport_markdown(options, trip.currency)
     assert "Train 12040 (Sleeper)" in text
@@ -176,10 +183,29 @@ def test_transport_options_get_live_train_and_bus_data(monkeypatch):
     assert "Tushar Travels" in text
     assert "12 seats left" in text
     assert "RailCore (train)" in text
+    assert "Return legs are estimated from the outbound fare" in text
 
     summary = "\n".join(routes.transport_summary_lines(options, trip.currency))
     assert "AVAILABLE-4" in summary
     assert "12 seats left" in summary
+
+
+def test_bus_scraper_is_experimental_and_off_by_default(monkeypatch):
+    monkeypatch.setenv("UPSCRAPE_API_KEY", "test-key")
+    monkeypatch.delenv("LIVE_BUS_SCRAPER", raising=False)
+    monkeypatch.setattr(
+        routes, "_road_route",
+        lambda a, b, origin, dest, online: routes._haversine_route(a, b, origin, dest),
+    )
+
+    def fail_bus_lookup(*args, **kwargs):
+        raise AssertionError("UpScrape bus scraper must be off by default")
+
+    monkeypatch.setattr(live_transport, "bus_lookup", fail_bus_lookup)
+    options = routes.search_transport(_munsiyari_trip(), online=True)
+    bus = next(o for o in options if o["mode"] == "bus")
+    assert bus["source"] == "estimate"
+    assert not any(leg.get("live") for leg in bus["legs"])
 
 
 def test_estimate_mode_still_reports_estimates(monkeypatch):

@@ -17,6 +17,7 @@ os.environ.pop("GROQ_API_KEY", None)
 os.environ.pop("SERPAPI_KEY", None)
 os.environ.pop("RAILCORE_KEY", None)
 os.environ.pop("UPSCRAPE_API_KEY", None)
+os.environ["LIVE_BUS_SCRAPER"] = "0"
 os.environ["MOCK_LATENCY_MS"] = "0"
 os.environ["ROUTE_LOOKUP_ONLINE"] = "0"  # road routes: offline straight-line estimates
 
@@ -37,6 +38,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("SERPAPI_KEY", raising=False)
     monkeypatch.delenv("RAILCORE_KEY", raising=False)
     monkeypatch.delenv("UPSCRAPE_API_KEY", raising=False)
+    monkeypatch.setenv("LIVE_BUS_SCRAPER", "0")
     backend.reset_graph()
     airports.clear_dynamic_cache()
     yield

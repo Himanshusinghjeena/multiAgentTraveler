@@ -195,7 +195,9 @@ def test_approval_flow_completes_with_template_itinerary():
     )
     assert result["status"] == "awaiting_approval"
     approval = result["approval"]
-    assert approval["recommended"] == {"flight_id": "fl-saver", "hotel_id": "ht-economy"}
+    assert approval["recommended"] == {
+        "flight_id": "fl-saver", "hotel_id": "ht-economy", "transport_id": "flight"
+    }
     assert {f["id"] for f in approval["flights"]} == {"fl-saver", "fl-ultra"}
     assert {h["id"] for h in approval["hotels"]} == {"ht-economy", "ht-budget"}
 
@@ -260,7 +262,9 @@ def test_human_can_ask_for_cheaper_options_then_approve():
     assert second["approval"]["iteration"] == 1
     assert second["budget_report"]["total"] == 63_000
     assert second["budget_report"]["verdict"] == "comfortable"
-    assert second["approval"]["recommended"] == {"flight_id": "fl-saver", "hotel_id": "ht-economy"}
+    assert second["approval"]["recommended"] == {
+        "flight_id": "fl-saver", "hotel_id": "ht-economy", "transport_id": "flight"
+    }
 
     final = backend.resume_travel_agent(result["thread_id"], {"action": "approve"}, graph=graph)
     assert final["status"] == "completed"
@@ -354,3 +358,117 @@ def test_llm_failure_falls_back_to_template_writer():
     assert final["status"] == "completed"
     assert final["writer"] == "template"
     assert "Trip Summary" in final["answer"]
+
+
+# --------------------------------------------------------------------------- #
+# Transport mode in the budget critic
+# --------------------------------------------------------------------------- #
+
+def _transport_option(mode: str, label: str, total: int, legs: list[dict] | None = None) -> dict:
+    return {
+        "id": mode, "mode": mode, "label": label, "icon": "", "legs": legs or [],
+        "total_duration_minutes": 60, "total_duration": "1h", "total_cost": total,
+        "cost_basis": "round trip", "per_person": True, "cheapest": False,
+        "fastest": False, "maps_url": "", "note": "", "source": "estimate",
+    }
+
+
+def _graph_with_choices():
+    flights = [_flight("only", "Only Air", 9_000, "saver")]
+    hotels = [_hotel("only", "Only Stay", 5_000, "budget")]
+    calls: list[int] = []
+
+    def flight_search(trip, *, max_price=None, limit=4):
+        return flights
+
+    def hotel_search(trip, *, max_price=None, limit=4):
+        return hotels
+
+    def transport_search(trip):
+        calls.append(1)
+        return [
+            _transport_option(
+                "flight", "Flight", 9_000,
+                [{"mode": "flight", "cost": 9_000, "duration_minutes": 90}],
+            ),
+            _transport_option(
+                "bus", "Bus (road)", 1_200,
+                [{"mode": "bus", "cost": 1_200, "duration_minutes": 360}],
+            ),
+        ]
+
+    graph = backend.build_graph(
+        flight_search=flight_search,
+        hotel_search=hotel_search,
+        transport_search=transport_search,
+        llm_factory=lambda: None,
+        checkpointer=MemorySaver(),
+    )
+    return graph, calls
+
+
+def test_budget_critic_uses_cheapest_viable_transport_when_flight_is_over():
+    graph, _ = _graph_with_choices()
+    result = backend.run_travel_agent(
+        "Plan a 3-day trip from Delhi to Rishikesh under ₹10,000", graph=graph
+    )
+    report = result["budget_report"]
+    # Flight + hotel = 14,000 > 10,000, but bus + hotel = 6,200 fits.
+    assert report["transport_mode"] == "bus"
+    assert report["transport_cost"] == 1_200
+    assert report["flight_cost"] == 0
+    assert report["total"] == 5_000 + 1_200
+    assert report["verdict"] == "comfortable"
+    assert result["approval"]["recommended"]["transport_id"] == "bus"
+
+
+def test_user_selected_transport_mode_is_passed_to_budget_critic():
+    graph, _ = _graph_with_choices()
+    result = backend.run_travel_agent(
+        "Plan a 3-day trip from Delhi to Rishikesh under ₹20,000", graph=graph
+    )
+    # Flight + hotel = 14,000 fits, so the default mode is flight.
+    assert result["approval"]["recommended"]["transport_id"] == "flight"
+    assert result["budget_report"]["total"] == 14_000
+
+    final = backend.resume_travel_agent(
+        result["thread_id"],
+        {"action": "approve", "flight_id": "fl-only", "hotel_id": "ht-only", "transport_id": "bus"},
+        graph=graph,
+    )
+    assert final["status"] == "completed"
+    assert final["selected_transport"]["mode"] == "bus"
+    assert final["budget_report"]["transport_mode"] == "bus"
+    assert final["budget_report"]["flight_cost"] == 0
+    assert final["budget_report"]["total"] == 5_000 + 1_200
+    assert "Bus (road)" in final["answer"]
+    assert "Flight | Not used" in final["answer"]
+
+
+def test_transport_agent_runs_once_across_budget_retries_and_cheaper_request():
+    providers = FakeProviders()
+    calls: list[int] = []
+
+    def transport_search(trip):
+        calls.append(1)
+        return [_transport_option(
+            "flight", "Flight", 50_000,
+            [{"mode": "flight", "cost": 50_000, "duration_minutes": 500}],
+        )]
+
+    graph = backend.build_graph(
+        flight_search=providers.flights,
+        hotel_search=providers.hotels,
+        transport_search=transport_search,
+        llm_factory=lambda: None,
+        checkpointer=MemorySaver(),
+    )
+    result = backend.run_travel_agent(
+        "Plan a 3-day trip from Delhi to Tokyo under ₹80,000", graph=graph
+    )
+    assert [e["agent"] for e in result["events"]].count("flight_agent") == 2
+    assert [e["agent"] for e in result["events"]].count("transport_agent") == 1
+    second = backend.resume_travel_agent(result["thread_id"], {"action": "cheaper"}, graph=graph)
+    assert second["status"] == "awaiting_approval"
+    assert [e["agent"] for e in second["events"]].count("transport_agent") == 1
+    assert len(calls) == 1

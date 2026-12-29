@@ -9,6 +9,9 @@
         approval: null,
         selectedFlight: null,
         selectedHotel: null,
+        selectedTransport: null,
+        map: null,
+        mapLayer: null,
         lastAnswer: "",
         busy: false,
     };
@@ -193,14 +196,20 @@
         if (option.cheapest) tags.push(`<span class="tag live">cheapest</span>`);
         if (option.fastest) tags.push(`<span class="tag">fastest</span>`);
         const liveLeg = (option.legs || []).some((leg) => leg.live);
-        if (liveLeg) tags.push(`<span class="tag live">live fare</span>`);
+        if (liveLeg) tags.push(`<span class="tag live">live outbound fare</span>`);
+        if ((option.legs || []).some((leg) => leg.return_estimated)) {
+            tags.push(`<span class="tag estimate">return estimated from outbound</span>`);
+        }
         const legs = (option.legs || []).map((leg) => {
             const via = (leg.via && leg.via.length)
                 ? `<span class="transport-via">via ${esc(leg.via.join(", "))}</span>`
                 : "";
             const cost = Number(leg.cost) ? `<span class="leg-cost">${money(leg.cost, cur)}</span>` : "";
-            const avail = leg.availability
-                ? `<span class="transport-avail ${/sold out|waitlist|regret|not available/i.test(leg.availability) ? "warn" : ""}">${esc(leg.availability)}</span>`
+            const availText = leg.availability
+                ? `${leg.live ? "outbound only: " : ""}${leg.availability}`
+                : "";
+            const avail = availText
+                ? `<span class="transport-avail ${/sold out|waitlist|regret|not available/i.test(availText) ? "warn" : ""}">${esc(availText)}</span>`
                 : "";
             const meta = [];
             if (leg.duration) meta.push(`⏱ ${esc(leg.duration)}`);
@@ -222,7 +231,9 @@
         const note = option.note
             ? detailBlock(option.note, "Good to know")
             : "";
-        return `<div class="transport-card ${option.cheapest ? "cheapest" : ""}">
+        const checked = option.id === state.selectedTransport;
+        return `<label class="transport-card ${option.cheapest ? "cheapest" : ""} ${checked ? "selected" : ""}">
+            <input class="transport-radio" type="radio" name="transportOpt" value="${esc(option.id)}" ${checked ? "checked" : ""} />
             <div class="transport-head">
                 <span class="transport-title">${esc(option.icon || "")} ${esc(option.label || option.mode)}</span>
                 <span class="transport-cost">${money(option.total_cost, cur)}<span class="meta">${esc(option.cost_basis || "")}</span></span>
@@ -230,14 +241,16 @@
             <div class="option-tags">${tags.join("")}</div>
             <div class="transport-legs">${legs}</div>
             ${note}
-            <div class="transport-foot"><span class="foot-note"></span>${maps}</div>
-        </div>`;
+            <div class="transport-foot"><span class="foot-note">Selected mode is used in the budget</span>${maps}</div>
+        </label>`;
     }
 
     function syncSelectedCards(kind) {
-        const selector = kind === "flight" ? 'input[name="flightOpt"]' : 'input[name="hotelOpt"]';
+        const selector = kind === "flight" ? 'input[name="flightOpt"]'
+            : kind === "hotel" ? 'input[name="hotelOpt"]' : 'input[name="transportOpt"]';
+        const cardSelector = kind === "transport" ? ".transport-card" : ".option-card";
         document.querySelectorAll(selector).forEach((input) => {
-            const card = input.closest(".option-card");
+            const card = input.closest(cardSelector);
             if (card) card.classList.toggle("selected", input.checked);
         });
     }
@@ -247,14 +260,29 @@
         if (!approval) return;
         const flights = approval.flights || [];
         const hotels = approval.hotels || [];
+        const transports = approval.transports || [];
         const flight = flights.find((option) => option.id === state.selectedFlight) || null;
         const hotel = hotels.find((option) => option.id === state.selectedHotel) || null;
+        const transport = transports.find((option) => option.id === state.selectedTransport) || null;
         const trip = approval.trip || {};
         const budget = Number(trip.budget) || 0;
         const currency = trip.currency || (flight && flight.currency) || "INR";
-        const flightCost = flight ? Number(flight.price) : 0;
+        const flightPrice = flight ? Number(flight.price) : 0;
         const hotelCost = hotel ? Number(hotel.total_price) : 0;
-        const total = flightCost + hotelCost;
+        const transportTotal = transport ? Number(transport.total_cost) || 0 : 0;
+        const mode = transport ? transport.mode : "";
+        const flightLegCost = transport ? (transport.legs || [])
+            .filter((leg) => leg.mode === "flight")
+            .reduce((sum, leg) => sum + (Number(leg.cost) || 0), 0) : 0;
+        let flightInTotal = flightPrice;
+        let transportInTotal = 0;
+        if (transport && mode !== "flight") {
+            flightInTotal = 0;
+            transportInTotal = transportTotal;
+        } else if (transport && mode === "flight") {
+            transportInTotal = Math.max(transportTotal - flightLegCost, 0);
+        }
+        const total = flightInTotal + hotelCost + transportInTotal;
         const remaining = budget - total;
         const pct = budget > 0 ? (total / budget) * 100 : 0;
 
@@ -268,20 +296,29 @@
             verdict = `Tight · only ${money(remaining, currency)} left`;
         }
         const nights = hotel ? hotel.nights : (trip.nights || 0);
-        const budgetLabel = flight ? money(budget, currency) : money(budget, currency);
+        const flightLabel = transport && mode && mode !== "flight" ? "Not used" : money(flightPrice, currency);
+        const transportLabel = transport ? (transport.label || mode || "Transport") : "No mode";
+        const transportMeta = transport && mode === "flight"
+            ? "road transfer only"
+            : (transport ? "round trip" : "not selected");
 
         $("budgetSummary").innerHTML = `
             <div class="budget-cell">
                 <div class="label">Budget</div>
-                <div class="value">${budgetLabel}</div>
+                <div class="value">${money(budget, currency)}</div>
             </div>
             <div class="budget-cell">
                 <div class="label">Flight</div>
-                <div class="value">${money(flightCost, currency)}</div>
+                <div class="value">${flightLabel}</div>
             </div>
             <div class="budget-cell">
                 <div class="label">Hotel · ${esc(nights)} night(s)</div>
                 <div class="value">${money(hotelCost, currency)}</div>
+            </div>
+            <div class="budget-cell">
+                <div class="label">Transport · ${esc(transportLabel)}</div>
+                <div class="value">${money(transportInTotal, currency)}</div>
+                <div class="meta">${esc(transportMeta)}</div>
             </div>
             <div class="budget-cell ${cls}">
                 <div class="label">Total</div>
@@ -293,14 +330,68 @@
             </div>`;
     }
 
+    function renderRouteMap(option) {
+        const wrap = $("routeMapWrap");
+        const el = $("routeMap");
+        const note = $("routeMapNote");
+        if (!wrap || !el || !note) return;
+        const mapData = option && option.map;
+        if (!mapData || !(mapData.points || []).length) {
+            wrap.classList.add("hidden");
+            return;
+        }
+        wrap.classList.remove("hidden");
+        if (!window.L) {
+            el.classList.add("hidden");
+            note.textContent = "Map needs internet access to load Leaflet + OpenStreetMap.";
+            return;
+        }
+        el.classList.remove("hidden");
+        note.textContent = `${option.label || option.mode} route · ${mapData.points.length} map points · OpenStreetMap`;
+        if (!state.map) {
+            state.map = window.L.map(el, { scrollWheelZoom: false });
+            window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+                maxZoom: 18,
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+            }).addTo(state.map);
+        }
+        if (state.mapLayer) {
+            state.map.removeLayer(state.mapLayer);
+        }
+        const layer = window.L.layerGroup().addTo(state.map);
+        const latlngs = mapData.points.map((point) => [point[0], point[1]]);
+        window.L.polyline(latlngs, { color: "#38bdf8", weight: 4, opacity: 0.85 }).addTo(layer);
+        const styles = {
+            origin: { color: "#6d8cff", fillColor: "#6d8cff", radius: 7 },
+            destination: { color: "#35d6c4", fillColor: "#35d6c4", radius: 7 },
+            stop: { color: "#f59e0b", fillColor: "#f59e0b", radius: 6 },
+            railhead: { color: "#f472b6", fillColor: "#f472b6", radius: 6 },
+            airport: { color: "#a78bfa", fillColor: "#a78bfa", radius: 6 },
+            town: { color: "#94a3b8", fillColor: "#94a3b8", radius: 4 },
+        };
+        (mapData.markers || []).forEach((marker) => {
+            const style = styles[marker.kind] || styles.town;
+            const point = window.L.circleMarker([marker.lat, marker.lon], {
+                ...style, weight: 2, opacity: 0.95, fillOpacity: 0.85,
+            }).addTo(layer);
+            point.bindTooltip(esc(marker.name));
+            point.bindPopup(`<strong>${esc(marker.name)}</strong>`);
+        });
+        state.mapLayer = layer;
+        state.map.fitBounds(window.L.latLngBounds(latlngs), { padding: [24, 24] });
+        setTimeout(() => { if (state.map) state.map.invalidateSize(); }, 0);
+    }
+
     function renderApproval(data) {
         const approval = data.approval || {};
         state.approval = approval;
         const flights = approval.flights || [];
         const hotels = approval.hotels || [];
+        const transports = approval.transports || [];
         const recommended = approval.recommended || {};
         state.selectedFlight = recommended.flight_id || (flights[0] && flights[0].id) || null;
         state.selectedHotel = recommended.hotel_id || (hotels[0] && hotels[0].id) || null;
+        state.selectedTransport = recommended.transport_id || (transports[0] && transports[0].id) || null;
 
         $("approvalMessage").textContent = approval.message || "";
 
@@ -325,7 +416,6 @@
             ? hotels.map(hotelCard).join("")
             : `<p class="muted">No hotel options found.</p>`;
 
-        const transports = approval.transports || [];
         const transportBox = $("transportOptions");
         if (transportBox) {
             transportBox.innerHTML = transports.length
@@ -345,11 +435,27 @@
                 state.selectedHotel = input.value;
                 syncSelectedCards("hotel");
                 updateTotals();
+                const chosenTransport = (state.approval.transports || [])
+                    .find((option) => option.id === state.selectedTransport);
+                renderRouteMap(chosenTransport);
+            });
+        });
+        document.querySelectorAll('input[name="transportOpt"]').forEach((input) => {
+            input.addEventListener("change", () => {
+                state.selectedTransport = input.value;
+                syncSelectedCards("transport");
+                updateTotals();
+                const chosen = (state.approval.transports || [])
+                    .find((option) => option.id === state.selectedTransport);
+                renderRouteMap(chosen);
             });
         });
 
         updateTotals();
         $("approvalSection").classList.remove("hidden");
+        const selectedOption = transports.find((option) => option.id === state.selectedTransport)
+            || transports[0];
+        renderRouteMap(selectedOption);
     }
 
     /* ------------------------------------------------------------- result */
@@ -432,6 +538,7 @@
         state.approval = null;
         state.selectedFlight = null;
         state.selectedHotel = null;
+        state.selectedTransport = null;
         state.lastAnswer = "";
         $("approvalSection").classList.add("hidden");
         $("resultSection").classList.add("hidden");
@@ -508,6 +615,7 @@
         try {
             const data = await api(`/api/trips/${encodeURIComponent(tripId)}`);
             state.approval = null;
+            state.selectedTransport = null;
             renderTrace(data);
             renderResult(data);
         } catch (error) {
@@ -549,7 +657,12 @@
                 showError("Select at least one flight or hotel option to approve.");
                 return;
             }
-            resume({ action: "approve", flight_id: state.selectedFlight, hotel_id: state.selectedHotel });
+            resume({
+                action: "approve",
+                flight_id: state.selectedFlight,
+                hotel_id: state.selectedHotel,
+                transport_id: state.selectedTransport,
+            });
         });
 
         $("cheaperBtn").addEventListener("click", () => {

@@ -1,8 +1,8 @@
 """Deterministic budget rules for the Budget Critic agent.
 
 No LLM is involved here: the total is recomputed from the selected (or
-recommended) flight and hotel prices and compared with the user's budget.
-Same inputs always give the same verdict.
+recommended) flight, hotel and transport mode prices and compared with the
+user's budget. Same inputs always give the same verdict.
 """
 
 from __future__ import annotations
@@ -45,6 +45,9 @@ class BudgetReport:
     currency: str
     flight_cost: float = 0.0
     hotel_cost: float = 0.0
+    transport_cost: float = 0.0
+    transport_mode: str = ""
+    transport_label: str = ""
     total: float = 0.0
     remaining: float = 0.0
     used_pct: float = 0.0
@@ -65,19 +68,51 @@ def evaluate(
     budget: float,
     currency: str,
     *,
+    transport: dict | None = None,
     iteration: int = 0,
 ) -> BudgetReport:
-    """Grade one flight + one hotel combination against the budget."""
+    """Grade one flight + hotel + transport mode combination against the budget.
+
+    The selected transport mode decides whether the flight fare is part of the
+    total: ``flight`` adds the flight fare plus its road transfer, while
+    ``train`` / ``bus`` / ``cab`` use that mode's full round-trip cost instead
+    of a flight. Without a transport option the old flight + hotel rule applies.
+    """
     budget = float(budget)
     flight_cost = float(flight["price"]) if flight else 0.0
     hotel_cost = float(hotel["total_price"]) if hotel else 0.0
     missing: list[str] = []
-    if flight is None:
+    transport_cost = 0.0
+    transport_mode = ""
+    transport_label = ""
+    flight_used = True
+    if transport:
+        transport_mode = str(transport.get("mode") or "").lower()
+        transport_label = str(transport.get("label") or transport_mode)
+        option_total = float(transport.get("total_cost") or 0.0)
+        if transport_mode == "flight":
+            if flight is None:
+                # No flight option: the transport estimate itself carries the fare.
+                flight_used = False
+                transport_cost = option_total
+            else:
+                flight_leg_cost = sum(
+                    float(leg.get("cost") or 0)
+                    for leg in transport.get("legs") or []
+                    if leg.get("mode") == "flight"
+                )
+                # The finalized flight option already contains the flight fare;
+                # only the road-transfer part is added on top of the flight row.
+                transport_cost = max(option_total - flight_leg_cost, 0.0) if flight_leg_cost > 0 else 0.0
+        else:
+            flight_used = False
+            transport_cost = option_total
+    if flight is None and flight_used:
         missing.append("flight")
     if hotel is None:
         missing.append("hotel")
 
-    total = flight_cost + hotel_cost
+    total = (flight_cost if flight_used else 0.0) + hotel_cost + transport_cost
     remaining = budget - total
     used_pct = (total / budget * 100.0) if budget > 0 else 0.0
 
@@ -101,7 +136,10 @@ def evaluate(
         suggestions.append("Try a different destination, or check the provider settings.")
     elif verdict == "over":
         message = f"Total {money(total)} is over your {money(budget)} budget by {money(-remaining)}."
-        suggestions.append("Pick a cheaper flight or hotel option.")
+        if transport_mode and transport_mode != "flight":
+            suggestions.append("Pick a cheaper transport mode, flight or hotel option.")
+        else:
+            suggestions.append("Pick a cheaper flight or hotel option.")
         suggestions.append(f"Raise the budget by {money(-remaining)}, or shorten the trip.")
     elif verdict == "tight":
         message = (
@@ -118,10 +156,13 @@ def evaluate(
     return BudgetReport(
         budget=budget,
         currency=currency,
-        flight_cost=flight_cost,
+        flight_cost=flight_cost if flight_used else 0.0,
         hotel_cost=hotel_cost,
-        total=total,
-        remaining=remaining,
+        transport_cost=round(transport_cost, 2),
+        transport_mode=transport_mode,
+        transport_label=transport_label,
+        total=round(total, 2),
+        remaining=round(remaining, 2),
         used_pct=round(used_pct, 1),
         verdict=verdict,
         within_budget=within_budget,

@@ -20,6 +20,41 @@ def _trip(state: dict[str, Any]) -> TripRequest:
     return TripRequest(**state["trip"])
 
 
+def _trip_stops(trip: TripRequest) -> list[str]:
+    """Ordered stops after the origin, ending with the main destination."""
+    stops = [name for name in (trip.stopovers or []) if name]
+    if trip.destination_city and (
+        not stops or stops[-1].lower() != trip.destination_city.lower()
+    ):
+        stops.append(trip.destination_city)
+    return stops or [trip.destination_city]
+
+
+def _destination_label(trip: TripRequest) -> str:
+    stops = _trip_stops(trip)
+    return " & ".join(stops) if len(stops) > 1 else trip.destination_city
+
+
+def _route_label(trip: TripRequest) -> str:
+    return " → ".join(_trip_stops(trip))
+
+
+def _day_stops(days: int, stops: list[str]) -> list[str]:
+    """Spread the trip days across the stops, in visit order."""
+    if not stops:
+        return [""] * days
+    if len(stops) == 1 or days <= 1:
+        return [stops[0]] * days
+    active = stops[:min(len(stops), days)]
+    counts = [1] * len(active)
+    remaining = days - len(active)
+    for index in range(remaining):
+        counts[index % len(active)] += 1
+    plan: list[str] = []
+    for stop, count in zip(active, counts):
+        plan.extend([stop] * count)
+    return plan
+
 def _transports(state: dict[str, Any]) -> list[dict]:
     """Transport modes with the selected (or recommended) flight fare applied."""
     flight = state.get("selected_flight")
@@ -90,10 +125,16 @@ def build_itinerary_prompt(state: dict[str, Any]) -> tuple[str, str]:
         "day-by-day itineraries in clean Markdown. Use only the trip facts given "
         "to you. Never change prices, dates, flight numbers or hotel names."
     )
-    user = f"""Plan a {trip.days}-day trip from {trip.origin_city} to {trip.destination_city}, {trip.destination_country}.
+    stop_line = ""
+    if trip.stopovers:
+        stop_line = (
+            f"- Route stops (in order): {_route_label(trip)} "
+            f"(stopovers: {', '.join(trip.stopovers)})\n"
+        )
+    user = f"""Plan a {trip.days}-day trip from {trip.origin_city} to {_destination_label(trip)}, {trip.destination_country}.
 
 Trip facts:
-- Dates: {trip.start_date} to {trip.end_date} ({trip.days} days, {trip.nights} nights)
+{stop_line}- Dates: {trip.start_date} to {trip.end_date} ({trip.days} days, {trip.nights} nights)
 - Budget: {format_money(trip.budget, currency)}
 - Flight: {_flight_line(flight, currency)}
 - Hotel: {_hotel_line(hotel, currency)}
@@ -109,6 +150,11 @@ Write the itinerary as Markdown:
 - Do not repeat flight, hotel or budget tables; those are added separately.
 - The flight arrives at airport {trip.destination_iata}. If {trip.destination_city} is a hill town or a different city, include the road transfer from that airport.
 - Destination tips must be realistic for {trip.destination_city}. If a price is estimated, call it an estimate."""
+    if trip.stopovers:
+        system += (
+            " This is a multi-stop trip. Split the days across the stops in visit order "
+            f"({_route_label(trip)}). Show the road transfer on the day the stop changes."
+        )
     return system, user
 
 
@@ -135,6 +181,11 @@ def fallback_itinerary(state: dict[str, Any]) -> str:
     remaining = float(report.get("remaining") or 0)
     daily_budget = remaining / max(trip.days, 1) if remaining > 0 else 0
     start = date.fromisoformat(trip.start_date)
+    stops = _trip_stops(trip)
+    multi = len(stops) > 1
+    day_stops = _day_stops(trip.days, stops)
+    mode = str(report.get("transport_mode") or "")
+    transport_label = report.get("transport_label") or mode
 
     lines: list[str] = []
     for index in range(trip.days):
@@ -142,31 +193,52 @@ def fallback_itinerary(state: dict[str, Any]) -> str:
         header_date = day_date.strftime("%a, %d %b %Y").replace(" 0", " ")
         hotel_name = hotel.get("name") if hotel else "your hotel"
         area = (hotel.get("area") if hotel else "") or trip.destination_city
+        stop = day_stops[index] if index < len(day_stops) else trip.destination_city
+        prev_stop = day_stops[index - 1] if index > 0 and index - 1 < len(day_stops) else None
+        at_main_dest = stop.lower() == trip.destination_city.lower()
+        stay_name = hotel_name if at_main_dest else f"a hotel in {stop}"
+        stay_area = area if at_main_dest else stop
+        stop_changed = multi and prev_stop is not None and prev_stop.lower() != stop.lower()
+        day_tag = f" · {stop}" if multi else ""
         if index == 0:
             theme = "Arrival"
             airline = (
                 f"{flight.get('airline')} {flight.get('flight_number')}"
                 if flight else "your flight"
             )
-            lines.append(f"### Day 1 — {header_date} · {theme}")
-            lines.append(f"- **Afternoon:** Arrive at {trip.destination_city} ({trip.destination_iata}) on {airline}. Take the airport transfer to {hotel_name} in {area} and check in.")
-            lines.append(f"- **Evening:** Easy walk around {area}, then dinner nearby.")
+            lines.append(f"### Day 1 — {header_date} · {theme}{day_tag}")
+            if multi:
+                lines.append(f"- **Afternoon:** Arrive at {stop} (nearest airport {trip.destination_iata}) on {airline}. Take the transfer to {stay_name} and check in.")
+                lines.append(f"- **Evening:** Easy walk around {stay_area}, then dinner nearby.")
+            else:
+                lines.append(f"- **Afternoon:** Arrive at {trip.destination_city} ({trip.destination_iata}) on {airline}. Take the airport transfer to {hotel_name} in {area} and check in.")
+                lines.append(f"- **Evening:** Easy walk around {area}, then dinner nearby.")
         elif index == trip.days - 1:
-            lines.append(f"### Day {index + 1} — {header_date} · Departure")
-            lines.append(f"- **Morning:** Breakfast, then explore a spot near {area} that you missed earlier.")
-            lines.append(f"- **Afternoon:** Check out of {hotel_name} and leave for the airport in time for the return flight.")
+            lines.append(f"### Day {index + 1} — {header_date} · Departure{day_tag}")
+            lines.append(f"- **Morning:** Breakfast, then explore a spot near {stay_area} that you missed earlier.")
+            if multi:
+                lines.append(f"- **Afternoon:** Check out of {stay_name} and leave for the airport ({trip.destination_iata}) in time for the return flight.")
+            else:
+                lines.append(f"- **Afternoon:** Check out of {hotel_name} and leave for the airport in time for the return flight.")
             lines.append("- **Evening:** Return flight home.")
         else:
             theme, morning, afternoon, evening = _FALLBACK_THEMES[(index - 1) % len(_FALLBACK_THEMES)]
-            lines.append(f"### Day {index + 1} — {header_date} · {theme}")
-            lines.append(f"- **Morning:** {morning}")
-            lines.append(f"- **Afternoon:** {afternoon}")
-            lines.append(f"- **Evening:** {evening}")
+            lines.append(f"### Day {index + 1} — {header_date} · {theme}{day_tag}")
+            if stop_changed:
+                lines.append(f"- **Morning:** Check out and travel from {prev_stop} to {stop}. Check in at {stay_name}.")
+                lines.append(f"- **Afternoon:** {afternoon}")
+                lines.append(f"- **Evening:** {evening} (in {stop})")
+            else:
+                lines.append(f"- **Morning:** {morning}")
+                lines.append(f"- **Afternoon:** {afternoon}")
+                lines.append(f"- **Evening:** {evening}")
         if daily_budget > 0:
             lines.append(f"- **Daily spend:** about {format_money(daily_budget, currency)} for food, local travel and entry fees.")
         else:
-            lines.append("- **Daily spend:** budget is already used by flight and hotel; choose free or low-cost activities.")
+            lines.append("- **Daily spend:** budget is already used by transport and hotel; choose free or low-cost activities.")
         lines.append("")
+    if multi:
+        lines.append(f"- **Route note:** Travel between stops by road; the selected mode is {transport_label or 'shown in How to Reach'}.")
     return "\n".join(lines).strip()
 
 
@@ -183,6 +255,15 @@ def build_final_prompt(state: dict[str, Any]) -> tuple[str, str]:
     iteration = state.get("budget_iterations", 0)
     transport_lines = route_tools.transport_summary_lines(_transports(state), currency)
     transport_block = "\n".join(transport_lines) if transport_lines else "- not available"
+    route_extra = ""
+    if trip.stopovers:
+        route_extra = f"\nRoute stops (in order): {_route_label(trip)}"
+    mode_line = ""
+    if report.get("transport_mode"):
+        mode_line = (
+            f"Selected transport mode: {report.get('transport_label') or report.get('transport_mode')} "
+            f"(transport cost in budget: {format_money(float(report.get('transport_cost') or 0), currency)})\n"
+        )
 
     system = (
         "You are a professional AI travel booking assistant. You format the final "
@@ -192,10 +273,10 @@ def build_final_prompt(state: dict[str, Any]) -> tuple[str, str]:
     user = f"""Build the final travel response for the user.
 
 User request: {trip.raw_query}
-Trip: {trip.days} days, {trip.origin_city} to {trip.destination_city}, {trip.start_date} to {trip.end_date}
+Trip: {trip.days} days, {trip.origin_city} to {_destination_label(trip)}, {trip.start_date} to {trip.end_date}{route_extra}
 Budget: {format_money(trip.budget, currency)}
 Budget critic rounds: {iteration} automatic retry round(s). Final verdict: {report.get('verdict')}.
-Selected flight: {_flight_line(flight, currency)}
+{mode_line}Selected flight: {_flight_line(flight, currency)}
 Selected hotel: {_hotel_line(hotel, currency)}
 Budget report: {report.get('message', '')}
 Remaining: {format_money(float(report.get('remaining') or 0), currency)}
@@ -219,7 +300,7 @@ Rules:
 - Keep the itinerary content from above under section 5.
 - Section 4 must list every mode given above with its time, cost, towns on the way, and name the cheapest and the fastest mode.
 - Mention that the flight/hotel data is estimated when its source is estimate, and that live prices must be verified at booking.
-- Section 6 must show budget, flight cost, hotel cost, total and remaining amount.
+- Section 6 must show budget, the selected transport mode cost, flight cost (when flying), hotel cost, total and remaining amount.
 - End with 2-3 practical recommendations.
 - Be concise: keep the whole answer short, with no filler and no repeated sentences."""
     return system, user
@@ -238,12 +319,20 @@ def fallback_final(state: dict[str, Any]) -> str:
     )
 
     lines: list[str] = []
-    lines.append(f"# {trip.days}-Day {trip.destination_city} Trip Plan")
+    destination_label = _destination_label(trip)
+    lines.append(f"# {trip.days}-Day {destination_label} Trip Plan")
     lines.append("")
-    lines.append(
-        f"**Route:** {trip.origin_city} ({trip.origin_iata}) → "
-        f"{trip.destination_city} ({trip.destination_iata})  "
-    )
+    if trip.stopovers:
+        route_text = (
+            f"{trip.origin_city} ({trip.origin_iata}) → {_route_label(trip)} "
+            f"({trip.destination_iata})"
+        )
+    else:
+        route_text = (
+            f"{trip.origin_city} ({trip.origin_iata}) → "
+            f"{trip.destination_city} ({trip.destination_iata})"
+        )
+    lines.append(f"**Route:** {route_text}  ")
     lines.append(
         f"**Dates:** {_short_date(trip.start_date)} to {_short_date(trip.end_date)} "
         f"({trip.days} days, {trip.nights} nights)  "
@@ -252,8 +341,15 @@ def fallback_final(state: dict[str, Any]) -> str:
     lines.append("")
 
     lines.append("## 1. Trip Summary")
+    if trip.stopovers:
+        summary_stops = (
+            f" via {', '.join(trip.stopovers)} to {trip.destination_city}, "
+            f"{trip.destination_country}"
+        )
+    else:
+        summary_stops = f" to {trip.destination_city}, {trip.destination_country}"
     lines.append(
-        f"A {trip.days}-day trip to {trip.destination_city}, {trip.destination_country}, "
+        f"A {trip.days}-day trip{summary_stops}, "
         f"with a total budget of {format_money(trip.budget, currency)}. "
         f"Budget verdict: **{verdict}** after {iteration} automatic retry round(s)."
     )
@@ -310,7 +406,16 @@ def fallback_final(state: dict[str, Any]) -> str:
     lines.append("| Item | Cost |")
     lines.append("| --- | --- |")
     lines.append(f"| Budget | {format_money(report.get('budget', trip.budget), currency)} |")
-    lines.append(f"| Flight (round trip) | {format_money(report.get('flight_cost', 0), currency)} |")
+    transport_mode = str(report.get("transport_mode") or "")
+    transport_cost = float(report.get("transport_cost") or 0)
+    transport_label = report.get("transport_label") or transport_mode
+    if transport_mode and transport_mode != "flight":
+        lines.append(f"| Transport — {transport_label} | {format_money(transport_cost, currency)} |")
+        lines.append(f"| Flight | Not used |")
+    else:
+        lines.append(f"| Flight (round trip) | {format_money(report.get('flight_cost', 0), currency)} |")
+        if transport_cost > 0:
+            lines.append(f"| Road transfer (shared) | {format_money(transport_cost, currency)} |")
     lines.append(f"| Hotel ({trip.nights} nights) | {format_money(report.get('hotel_cost', 0), currency)} |")
     lines.append(f"| **Total** | **{format_money(report.get('total', 0), currency)}** |")
     remaining = float(report.get("remaining") or 0)
@@ -347,12 +452,26 @@ def fallback_final(state: dict[str, Any]) -> str:
             "- Train and bus fares/availability are estimates. Set RAILCORE_KEY (train) and "
             "UPSCRAPE_API_KEY (bus) for live fares and seats."
         )
+    if transport_mode and transport_mode != "flight":
+        lines.append(
+            f"- The budget above includes the selected transport mode: {transport_label} "
+            f"({format_money(transport_cost, currency)} round trip). Flight fare is not included."
+        )
+    if trip.stopovers:
+        lines.append(
+            f"- Multi-stop route: {_route_label(trip)}. Book a stay in each stop and keep "
+            "buffer time for the road transfers between stops."
+        )
     cheapest = next((o for o in transports if o.get("cheapest")), None)
     if cheapest and cheapest.get("mode") in ("train", "bus"):
+        if transport_mode and transport_mode != "flight":
+            tip_tail = "This is the selected transport mode in the budget above."
+        else:
+            tip_tail = "The budget above assumes the flight."
         lines.append(
             f"- Travel cost tip: {cheapest.get('label')} is cheaper than flying — about "
             f"{format_money(cheapest.get('total_cost', 0), currency)} round trip, "
-            f"{cheapest.get('total_duration', '-')} each way. The budget above assumes the flight."
+            f"{cheapest.get('total_duration', '-')} each way. {tip_tail}"
         )
     lines.append("- Book flights and hotels early, and keep digital and printed copies of your itinerary.")
     return "\n".join(lines).strip() + "\n"

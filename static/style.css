@@ -547,7 +547,7 @@ textarea::placeholder {
 
 .budget-summary {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 10px;
     margin-bottom: 6px;
 }
@@ -737,15 +737,52 @@ textarea::placeholder {
     gap: 10px;
 }
 
-.transport-card {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 14px;
+.route-map-wrap {
+    margin-bottom: 12px;
+    padding: 10px;
     border-radius: var(--radius-sm);
     background: var(--surface-3);
     border: 1px solid var(--border);
-    transition: border-color 0.15s, transform 0.12s;
+}
+
+.route-map {
+    width: 100%;
+    height: 300px;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #0b1220;
+}
+
+.route-map.hidden {
+    display: none;
+}
+
+.map-note {
+    margin: 8px 2px 0;
+    font-size: 0.72rem;
+}
+
+.transport-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px 14px 14px 42px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, transform 0.12s;
+}
+
+.transport-radio {
+    position: absolute;
+    left: 14px;
+    top: 17px;
+    width: 16px;
+    height: 16px;
+    accent-color: #35d6c4;
+    cursor: pointer;
 }
 
 .transport-card:hover {
@@ -756,6 +793,12 @@ textarea::placeholder {
 .transport-card.cheapest {
     border-color: rgba(53, 214, 196, 0.55);
     box-shadow: 0 0 0 1px rgba(53, 214, 196, 0.14);
+}
+
+.transport-card.selected {
+    border-color: rgba(53, 214, 196, 0.8);
+    background: rgba(53, 214, 196, 0.08);
+    box-shadow: 0 0 0 1px rgba(53, 214, 196, 0.3);
 }
 
 .transport-head {
@@ -1210,6 +1253,10 @@ footer {
 @media (max-width: 860px) {
     .budget-summary {
         grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .route-map {
+        height: 240px;
     }
 
     .option-grids,
