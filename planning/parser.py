@@ -60,6 +60,211 @@ MIN_BUDGET = 1_000
 MAX_BUDGET = 100_000_000
 MAX_DAYS = 30
 
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+_MONTH_PATTERN = (
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_WEEKDAY_PATTERN = (
+    r"(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|"
+    r"fri(?:day)?|sat(?:urday)?|sun(?:day)?)"
+)
+_DATE_PREFIX = (
+    r"(?:(?:on|from|by|around|for|during|starting(?:\s+(?:on|from))?|"
+    r"start(?:ing)?(?:\s+(?:on|from))?|beginning(?:\s+on)?|"
+    r"departing(?:\s+on)?|leaving(?:\s+on)?)\s+)?"
+)
+_WORD_NUMBERS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "a": 1, "an": 1,
+}
+
+
+def _add_months(day: date, months: int) -> date:
+    month_index = day.month - 1 + months
+    year = day.year + month_index // 12
+    month = month_index % 12 + 1
+    # Clamp the day to the last day of the target month (e.g. 31 Jan + 1 month).
+    for candidate in (day.day, 30, 29, 28):
+        try:
+            return date(year, month, candidate)
+        except ValueError:
+            continue
+    return date(year, month, 28)
+
+
+def _remove_span(text: str, start: int, end: int) -> str:
+    return re.sub(r"\s+", " ", f"{text[:start]} {text[end:]}").strip()
+
+
+def _month_day(
+    day_text: str, month_text: str, year_text: str | None, base_day: date
+) -> date:
+    month = _MONTHS[month_text[:3].lower()]
+    day_num = int(day_text)
+    explicit_year = int(year_text) if year_text else None
+    if explicit_year is not None:
+        try:
+            result = date(explicit_year, month, day_num)
+        except ValueError as exc:
+            raise ParseError(
+                "That start date is not valid. Please use a real date, like '15 May' or 'next Friday'."
+            ) from exc
+        if result < base_day:
+            raise ParseError("That start date is in the past. Please choose a future date.")
+        return result
+
+    # No year given: use the next future occurrence. This also handles leap day
+    # (29 February) by moving to the next year where the date exists.
+    for year in range(base_day.year, base_day.year + 9):
+        try:
+            result = date(year, month, day_num)
+        except ValueError:
+            continue
+        if result >= base_day:
+            return result
+    raise ParseError(
+        "That start date is not valid. Please use a real date, like '15 May' or 'next Friday'."
+    )
+
+
+def parse_start_date(text: str, today: date | None = None) -> tuple[date | None, str]:
+    """Find a natural-language start date and return it with the date phrase removed.
+
+    Supports ``today``, ``tomorrow``, weekdays (``next Friday``), explicit dates
+    (``15 May``, ``May 15, 2027``, ``2027-05-15``), month names (``in May``),
+    weekends (``this weekend``) and offsets (``in 2 weeks``).
+    """
+    base_day = today or date.today()
+
+    patterns: list[tuple[re.Pattern[str], str]] = [
+        (
+            re.compile(
+                rf"\b{_DATE_PREFIX}(\d{{4}})[-/](\d{{1,2}})[-/](\d{{1,2}})\b", re.IGNORECASE
+            ),
+            "iso",
+        ),
+        (
+            re.compile(
+                rf"\b{_DATE_PREFIX}(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MONTH_PATTERN}\b"
+                rf"(?:\s*,?\s*(\d{{4}}))?",
+                re.IGNORECASE,
+            ),
+            "day_month",
+        ),
+        (
+            re.compile(
+                rf"\b{_DATE_PREFIX}{_MONTH_PATTERN}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b"
+                rf"(?:\s*,?\s*(\d{{4}}))?",
+                re.IGNORECASE,
+            ),
+            "month_day",
+        ),
+        (
+            re.compile(
+                r"\b(?:(?:on|from|starting|start|by)\s+)?"
+                r"(day\s+after\s+tomorrow|tomorrow|today)\b",
+                re.IGNORECASE,
+            ),
+            "relative_day",
+        ),
+        (
+            re.compile(
+                r"\b(?:(on|from|for|starting|start)\s+)?"
+                r"(?:(this|next|coming)\s+)?weekend\b",
+                re.IGNORECASE,
+            ),
+            "weekend",
+        ),
+        (
+            re.compile(
+                r"\b(?:(?:on|from|by|starting|start|beginning|departing|leaving)\s+)?"
+                rf"(?:(next|this|coming)\s+)?{_WEEKDAY_PATTERN}\b",
+                re.IGNORECASE,
+            ),
+            "weekday",
+        ),
+        (
+            re.compile(
+                r"\b(?:(?:starting|start)\s+)?(?:in|after)\s+"
+                r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an)\s*"
+                r"(days?|weeks?|months?)\b",
+                re.IGNORECASE,
+            ),
+            "offset",
+        ),
+        (
+            re.compile(
+                rf"\b(?:in|during|next|by)\s+{_MONTH_PATTERN}\b(?:\s+(\d{{4}}))?",
+                re.IGNORECASE,
+            ),
+            "month_only",
+        ),
+    ]
+
+    for pattern, kind in patterns:
+        match = pattern.search(text)
+        if not match:
+            continue
+        if kind == "weekend" and not (match.group(1) or match.group(2)):
+            # A bare "weekend" (for example "weekend getaway") is a trip style,
+            # not an explicit start date.
+            continue
+        groups = match.groups()
+        start: date
+        if kind == "iso":
+            year, month, day_num = int(groups[0]), int(groups[1]), int(groups[2])
+            try:
+                start = date(year, month, day_num)
+            except ValueError as exc:
+                raise ParseError(
+                    "That start date is not valid. Please use a real date, like '15 May' or 'next Friday'."
+                ) from exc
+            if start < base_day:
+                raise ParseError("That start date is in the past. Please choose a future date.")
+        elif kind == "day_month":
+            start = _month_day(groups[0], groups[1], groups[2], base_day)
+        elif kind == "month_day":
+            start = _month_day(groups[1], groups[0], groups[2], base_day)
+        elif kind == "relative_day":
+            phrase = " ".join(groups[-1].lower().split())
+            offset_days = {"today": 0, "tomorrow": 1, "day after tomorrow": 2}[phrase]
+            start = base_day + timedelta(days=offset_days)
+        elif kind == "weekend":
+            mode = (groups[1] or "").lower()
+            days_ahead = (5 - base_day.weekday()) % 7  # Saturday
+            if days_ahead == 0 and mode == "next":
+                days_ahead = 7
+            start = base_day + timedelta(days=days_ahead)
+        elif kind == "weekday":
+            mode = (groups[0] or "").lower()
+            weekday_name = groups[1][:3].lower()
+            target = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}[weekday_name]
+            days_ahead = (target - base_day.weekday()) % 7
+            if days_ahead == 0 and mode == "next":
+                days_ahead = 7
+            start = base_day + timedelta(days=days_ahead)
+        elif kind == "offset":
+            raw_count = groups[0].lower()
+            count = _WORD_NUMBERS.get(raw_count) or int(raw_count)
+            unit = groups[1].lower()
+            if unit.startswith("day"):
+                start = base_day + timedelta(days=count)
+            elif unit.startswith("week"):
+                start = base_day + timedelta(days=count * 7)
+            else:
+                start = _add_months(base_day, count)
+        else:  # month_only
+            start = _month_day("1", groups[0], groups[1], base_day)
+        return start, _remove_span(text, match.start(), match.end())
+
+    return None, text
+
 
 class TripRequest(BaseModel):
     origin_iata: str = Field(min_length=3, max_length=3)
@@ -168,7 +373,9 @@ def _resolve_route(query: str) -> tuple[str | None, str | None, str | None]:
     # "from A to B"
     match = re.search(
         r"\bfrom\s+([a-z0-9 .]+?)\s+\bto\s+([a-z0-9 .]+?)"
-        r"(?=\s+(?:on|for|under|below|within|budget|including|with|in|at|by)\b|[.,!?]|$)",
+        r"(?=\s+(?:on|for|under|below|within|budget|including|with|in|at|by|"
+        r"starting|start|beginning|departing|leaving|during|next|this|coming|"
+        r"tomorrow|today)\b|[.,!?]|$)",
         lowered,
     )
     if match:
@@ -180,7 +387,9 @@ def _resolve_route(query: str) -> tuple[str | None, str | None, str | None]:
     # "to B from A"
     match = re.search(
         r"\bto\s+([a-z0-9 .]+?)\s+\bfrom\s+([a-z0-9 .]+?)"
-        r"(?=\s+(?:on|for|under|below|within|budget|including|with|in|at|by)\b|[.,!?]|$)",
+        r"(?=\s+(?:on|for|under|below|within|budget|including|with|in|at|by|"
+        r"starting|start|beginning|departing|leaving|during|next|this|coming|"
+        r"tomorrow|today)\b|[.,!?]|$)",
         lowered,
     )
     if match:
@@ -192,7 +401,9 @@ def _resolve_route(query: str) -> tuple[str | None, str | None, str | None]:
     explicit_origin = None
     match = re.search(
         r"\bfrom\s+([a-z0-9 .]+?)"
-        r"(?=\s+(?:to|for|under|below|within|budget|including|with|on|in|at|by)\b|[.,!?]|$)",
+        r"(?=\s+(?:to|for|under|below|within|budget|including|with|on|in|at|by|"
+        r"starting|start|beginning|departing|leaving|during|next|this|coming|"
+        r"tomorrow|today)\b|[.,!?]|$)",
         lowered,
     )
     if match:
@@ -202,7 +413,9 @@ def _resolve_route(query: str) -> tuple[str | None, str | None, str | None]:
     explicit_dest_place = None
     match = re.search(
         r"\bto\s+([a-z0-9 .]+?)"
-        r"(?=\s+(?:from|for|under|below|within|budget|including|with|on|in|at|by)\b|[.,!?]|$)",
+        r"(?=\s+(?:from|for|under|below|within|budget|including|with|on|in|at|by|"
+        r"starting|start|beginning|departing|leaving|during|next|this|coming|"
+        r"tomorrow|today)\b|[.,!?]|$)",
         lowered,
     )
     if match:
@@ -239,7 +452,10 @@ def parse_request(message: str, *, today: date | None = None) -> TripRequest:
     if len(query) < 3:
         raise ParseError("Please describe your trip. Example: '4-day trip from Delhi to Manali under ₹20,000'.")
 
-    origin_iata, destination_iata, destination_place = _resolve_route(query)
+    base_day = today or date.today()
+    explicit_start, content_query = parse_start_date(query, base_day)
+
+    origin_iata, destination_iata, destination_place = _resolve_route(content_query)
     if not destination_iata:
         raise ParseError(
             "I could not find a destination in your request. "
@@ -250,7 +466,7 @@ def parse_request(message: str, *, today: date | None = None) -> TripRequest:
     if origin_iata == destination_iata:
         raise ParseError("Origin and destination are the same. Please name two different places.")
 
-    budget_result = parse_budget(query, config.default_currency())
+    budget_result = parse_budget(content_query, config.default_currency())
     if budget_result is None:
         raise ParseError(
             "I could not find a budget in your request. "
@@ -262,13 +478,12 @@ def parse_request(message: str, *, today: date | None = None) -> TripRequest:
     if budget > MAX_BUDGET:
         raise ParseError("The budget looks too high. Please give a smaller amount.")
 
-    days = parse_days(query, config.default_days())
+    days = parse_days(content_query, config.default_days())
     if days < 1 or days > MAX_DAYS:
         raise ParseError(f"Trip length must be between 1 and {MAX_DAYS} days.")
     nights = max(days - 1, 1)
 
-    base_day = today or date.today()
-    start = base_day + timedelta(days=30)
+    start = explicit_start or (base_day + timedelta(days=30))
     end = start + timedelta(days=nights)
 
     return TripRequest(

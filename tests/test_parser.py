@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
-from planning.parser import ParseError, parse_budget, parse_days, parse_request
+from planning.parser import (
+    ParseError,
+    parse_budget,
+    parse_days,
+    parse_request,
+    parse_start_date,
+)
 
 
 def test_budget_dollar_before_amount():
@@ -237,3 +245,53 @@ def test_india_spot_airports_are_valid_indian_airports():
         assert info and info.get("country") == "IN", f"{alias} -> {code}"
         assert name and airports._clean(alias) == alias, alias
         assert airports.resolve_place(alias) == (code, name)
+
+
+def test_natural_language_start_dates():
+    base = date(2026, 12, 28)  # Monday
+    cases = {
+        "Plan a 5-day trip from Delhi to Manali on 15 May under ₹20,000": ("2027-05-15", "2027-05-19", "KUU"),
+        "Plan a 5-day trip from Delhi to Manali starting next Friday under ₹20,000": ("2027-01-01", "2027-01-05", "KUU"),
+        "Plan a 4-day trip from Delhi to Goa on May 15, 2027 under ₹30,000": ("2027-05-15", "2027-05-18", "GOI"),
+        "Plan a 4-day trip from Delhi to Goa on 2027-05-15 under ₹30,000": ("2027-05-15", "2027-05-18", "GOI"),
+        "Plan a 4-day trip from Delhi to Goa tomorrow under ₹30,000": ("2026-12-29", "2027-01-01", "GOI"),
+        "Plan a 4-day trip from Delhi to Goa in 2 weeks under ₹30,000": ("2027-01-11", "2027-01-14", "GOI"),
+        "Plan a 4-day trip from Delhi to Goa next month under ₹30,000": ("2027-01-27", "2027-01-30", "GOI"),
+        "Plan a 4-day trip from Delhi to Goa this weekend under ₹30,000": ("2027-01-02", "2027-01-05", "GOI"),
+    }
+    for query, (start, end, iata) in cases.items():
+        trip = parse_request(query, today=base)
+        assert (trip.start_date, trip.end_date, trip.destination_iata) == (start, end, iata), query
+        assert trip.raw_query == query
+
+
+def test_default_start_date_is_today_plus_30_days():
+    trip = parse_request(
+        "Plan a 5-day trip from Delhi to Manali under ₹20,000",
+        today=date(2026, 12, 28),
+    )
+    assert trip.start_date == "2027-01-27"
+    assert trip.end_date == "2027-01-31"
+
+
+def test_weekday_and_leap_day_rules():
+    friday = date(2027, 1, 1)
+    assert parse_start_date("trip next Friday under ₹20,000", friday)[0] == date(2027, 1, 8)
+    assert parse_start_date("trip this Friday under ₹20,000", friday)[0] == date(2027, 1, 1)
+    assert parse_start_date("trip on 29 February under ₹20,000", date(2026, 3, 1))[0] == date(2028, 2, 29)
+
+
+def test_past_or_invalid_explicit_date_is_rejected():
+    base = date(2026, 12, 28)
+    with pytest.raises(ParseError) as exc:
+        parse_request("4-day trip from Delhi to Goa on 15 May 2026 under ₹30,000", today=base)
+    assert "past" in str(exc.value).lower()
+    with pytest.raises(ParseError) as exc:
+        parse_request("4-day trip from Delhi to Goa on 31 February 2027 under ₹30,000", today=base)
+    assert "not valid" in str(exc.value).lower()
+
+
+def test_date_phrase_is_removed_before_route_lookup():
+    start, cleaned = parse_start_date("trip to manali starting next Friday under 20000", date(2026, 12, 28))
+    assert start == date(2027, 1, 1)
+    assert cleaned == "trip to manali under 20000"

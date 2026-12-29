@@ -13,6 +13,18 @@ switches to **live Groq LLM + live SerpApi (Google Flights / Google Hotels) pric
 
 ---
 
+## UI preview
+
+**Approval screen** — parallel agent trace with timings, Budget Critic retry rounds, flight/hotel cards and all transport modes. The request `Plan a 5-day trip from Delhi to Manali starting next Friday under ₹20,000` shows both the retry loop and natural-language date parsing.
+
+![TripMate approval screen with agent trace timings, budget critic retries and transport cards](docs/screenshots/approval.png)
+
+**Final itinerary** — the approved picks are written into a day-by-day plan, dated from the parsed start date (Friday, 1 Jan 2027).
+
+![TripMate final travel plan with parsed dates](docs/screenshots/result.png)
+
+---
+
 ## What changed vs. TripMate-AI
 
 | Problem in the original | Upgrade in TripMate Pro |
@@ -112,6 +124,7 @@ static/style.css         responsive dark theme + print styles
 static/app.js            fetch calls, approval cards, live totals, trace, history
 tests/                   parser, budget, graph, API tests (no keys, no network)
 scripts/demo_flow.py     run the full graph in the terminal and print the trace
+docs/screenshots/        UI screenshots used in this README
 ```
 
 ## Setup
@@ -162,7 +175,7 @@ Supported input formats:
 - Route: `from Delhi to Manali`, `to Manali from Delhi`, `Munnar trip from Bengaluru`, `DEL to PGH`
 - Indian spots: about 180 popular Indian tourist places (hill stations, beaches, heritage towns, islands) are mapped to the nearest airport with scheduled flights. For example, `Munsiyari` and `Nainital` fly into Pantnagar (`PGH`), `Manali` into Kullu (`KUU`), `Rishikesh` into Dehradun (`DED`), `Leh` into `IXL`. Flights search the airport; hotels and the itinerary use the place name.
 - Any other Indian place: with `ROUTE_LOOKUP_ONLINE=1`, an unlisted town, village or tourist spot is looked up on OpenStreetMap Nominatim and mapped to the nearest Indian airport. Old names and spellings such as `Banaras`, `Bombay` or `Kashi` also work this way; no alias table is needed. Small typos are tolerated offline for known names, and online the LLM (when `GROQ_API_KEY` is set) suggests the correct Indian place, which is then checked in the local tables or Nominatim. Unknown non-Indian names are still rejected.
-- Dates: start = today + 30 days, end = start + nights (`days - 1`, minimum 1)
+- Dates: natural-language start dates work, e.g. `on 15 May`, `15th May 2027`, `May 15, 2027`, `2027-05-15`, `next Friday`, `this Friday`, `tomorrow`, `next month`, `this weekend`, `in 2 weeks`. Without a date, start = today + 30 days. End = start + nights (`days - 1`, minimum 1). A month/day without a year uses the next future occurrence (for example `15 May` asked in December means next May). Explicit past or invalid dates are rejected.
 
 ### API
 
@@ -191,9 +204,9 @@ payload, and the final Markdown answer.
 python -m pytest -q
 ```
 
-84 tests, no network and no API keys:
+89 tests, no network and no API keys:
 
-- `tests/test_parser.py` — budget/currency/day/route parsing and validation errors.
+- `tests/test_parser.py` — budget/currency/day/route parsing, natural-language start dates (`next Friday`, `15 May`, `in 2 weeks`, etc.) and validation errors.
 - `tests/test_budget.py` — verdict thresholds, missing options, money formatting.
 - `tests/test_graph.py` — parallel overlap + wall-clock check, automatic retry loop,
   loop caps, approve / cheaper / recheck / unknown-id fallback, LLM injection and
@@ -260,5 +273,4 @@ plain rates. The rates are rounded averages for planning, not quotes.
   availability needs Starter. RailCore is an independent API, not IRCTC.
 - UpScrape: one bus lookup asks for 10 results (1 credit) and picks the cheapest bus
   with seats left. If MakeMyTrip has no bus listed for the route/date, the estimate stays.
-- Dates are not parsed from the request text yet (`today + 30 days` is used).
 - The UI is verified by API tests and a live server check; no browser automation is included.
