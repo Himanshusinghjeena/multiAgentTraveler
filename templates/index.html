@@ -61,13 +61,38 @@
                 </button>
             </div>
 
-            <div class="quick-prompts">
-                <button class="chip" type="button" data-prompt="Plan a 5-day trip from Delhi to Manali under ₹20,000">🏔️ Manali · ₹20k</button>
-                <button class="chip" type="button" data-prompt="Plan a 4-day trip from Delhi to Munsiyari under ₹18,000">⛰️ Munsiyari · ₹18k</button>
-                <button class="chip" type="button" data-prompt="Plan a 3-day weekend getaway from Delhi to Rishikesh under ₹10,000">🌊 Rishikesh · ₹10k</button>
-                <button class="chip" type="button" data-prompt="Plan a 4-day trip from Mumbai to Goa under ₹25,000">🏖️ Goa · ₹25k</button>
-                <button class="chip" type="button" data-prompt="Plan a 5-day trip from Bengaluru to Munnar under ₹30,000">🍃 Munnar · ₹30k</button>
+            <div class="quick-prompts" aria-label="Quick demo prompts">
+                <span class="quick-label">Try one:</span>
+                <button class="chip" type="button" data-prompt="Plan a 5-day trip from Delhi to Rishikesh and Mussoorie starting next Friday under ₹15,000">🏔️ 5d Delhi → Rishikesh &amp; Mussoorie (₹15k)</button>
+                <button class="chip" type="button" data-prompt="Plan a 4-day trip from Bengaluru to Munnar under ₹30,000">🏖️ 4d Bengaluru → Munnar (₹30k)</button>
+                <button class="chip" type="button" data-prompt="Plan a 5-day trip from Delhi to Tokyo under ₹80,000">🗼 5d Delhi → Tokyo (₹80k)</button>
+                <button class="chip" type="button" data-prompt="Plan a 5-day trip from Delhi to Manali under ₹20,000">⛰️ 5d Delhi → Manali (₹20k)</button>
             </div>
+        </section>
+
+        <section id="stepperSection" class="panel-section stepper-section hidden" aria-live="polite">
+            <div class="section-head">
+                <h2>Live agent progress</h2>
+                <span id="stepperStatus" class="meta"></span>
+            </div>
+            <ol id="agentStepper" class="agent-stepper">
+                <li class="step" data-step="1">
+                    <span class="step-bullet">1</span>
+                    <span class="step-copy"><strong>Parsing route</strong><small>Dates, stops and budget</small></span>
+                </li>
+                <li class="step" data-step="2">
+                    <span class="step-bullet">2</span>
+                    <span class="step-copy"><strong>Searching in parallel</strong><small>Flights, hotels &amp; roads</small></span>
+                </li>
+                <li class="step" data-step="3">
+                    <span class="step-bullet">3</span>
+                    <span class="step-copy"><strong>Checking budget</strong><small>Critic and retry loop</small></span>
+                </li>
+                <li class="step" data-step="4">
+                    <span class="step-bullet">4</span>
+                    <span class="step-copy"><strong>Ready for approval</strong><small>Your pick decides the plan</small></span>
+                </li>
+            </ol>
         </section>
 
         <section id="traceSection" class="panel-section hidden">
@@ -148,6 +173,19 @@
             </div>
         </section>
     </main>
+
+    <div id="stickySummary" class="sticky-summary no-print hidden" role="region" aria-label="Selected plan summary">
+        <div class="sticky-info">
+            <span class="sticky-label">Your picks</span>
+            <span id="stickyPicks" class="sticky-picks"></span>
+        </div>
+        <div class="sticky-total">
+            <span class="sticky-label">Total</span>
+            <strong id="stickyTotal"></strong>
+            <span id="stickyBudget" class="sticky-budget"></span>
+        </div>
+        <button id="stickyApproveBtn" class="primary-btn" type="button">Approve plan</button>
+    </div>
 
     <footer>
         FastAPI · LangGraph · Groq · SerpApi · RailCore · Leaflet/OSM · SQLite

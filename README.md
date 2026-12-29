@@ -16,11 +16,11 @@ switches to **live Groq LLM + live SerpApi (Google Flights / Google Hotels) pric
 
 ## UI preview
 
-**Approval screen** — parallel agent trace with timings, Budget Critic retry rounds, transport/flight/hotel selection, live budget totals, the embedded Leaflet/OpenStreetMap route map and all transport modes. The request `Plan a 5-day trip from Delhi to Rishikesh and Mussoorie starting next Friday under ₹15,000` shows the retry loop, multi-stop route, transport mode in the budget and natural-language date parsing. These screenshots were captured in offline demo mode with `MOCK_LATENCY_MS=600` so the parallel timings are visible; the default latency is now `0`.
+**Approval screen** — live agent progress stepper, parallel agent trace with timings, Budget Critic retry rounds, a segmented budget bar (blue transport, purple hotel, green buffer), transport/flight/hotel cards with Cheapest / Fastest / Best value pills, the embedded Leaflet/OpenStreetMap route map, a sticky summary bar with the live selected total, and one-click quick-try prompt chips (the Rishikesh & Mussoorie chip runs the multi-stop + budget-retry demo in one click). The request `Plan a 5-day trip from Delhi to Rishikesh and Mussoorie starting next Friday under ₹15,000` shows the retry loop, multi-stop route, transport mode in the budget and natural-language date parsing. These screenshots were captured in offline demo mode with `MOCK_LATENCY_MS=600` so the parallel timings are visible; the default latency is now `0`. The sticky summary bar is shown in page flow for the full-page screenshot; on the live page it stays fixed at the bottom while you pick options.
 
 ![TripMate approval screen with agent trace timings, budget critic retries, route map and transport cards](docs/screenshots/approval.jpg)
 
-**Final itinerary** — the approved transport, flight and hotel are written into a day-by-day plan, dated from the parsed start date (Friday, 1 Jan 2027) and split across both stops.
+**Final itinerary** — the approved transport, flight and hotel are written into a day-by-day plan, dated from the parsed start date (Friday, 1 Jan 2027) and split across both stops. The itinerary renders as Day tabs with activity cards and Morning / Afternoon / Evening / Daily spend badges instead of one long markdown block; all days print together.
 
 ![TripMate final travel plan with parsed dates and multi-stop route](docs/screenshots/result.jpg)
 
@@ -36,7 +36,7 @@ switches to **live Groq LLM + live SerpApi (Google Flights / Google Hotels) pric
 | Flights had no prices (AviationStack status only), hotels were web-search snippets | **Priced options**: Google Flights + Google Hotels via SerpApi (live prices, optional). Offline fallback builds deterministic priced options so the graph always runs and is testable. |
 | No guardrails | Input validation (budget, destination, days, origin ≠ destination, length limits), provider failure fallbacks, bounded loops, 404/409/422 API errors, LLM failure fallback to a template writer. |
 | Postgres required to run | **SQLite** for checkpoints + trip history: zero setup, no server. |
-| Basic page | Approval UI with selectable transport/flight/hotel cards, live budget total + meter, agent trace with per-step timings, a Leaflet/OpenStreetMap route map, markdown rendering, copy / download `.md` / print-to-PDF, recent trips history. |
+| Basic page | Modern glass UI: live agent progress stepper, one-click quick-try prompt chips, selectable transport/flight/hotel cards with Cheapest / Fastest / Best value pills, segmented budget bar with legend, sticky live-total summary bar, agent trace with per-step timings, Leaflet/OpenStreetMap route map, day-tab itinerary with activity badges, copy / download `.md` / print-to-PDF, and recent trips history. |
 
 ---
 

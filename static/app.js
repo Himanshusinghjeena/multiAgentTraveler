@@ -14,6 +14,14 @@
         mapLayer: null,
         lastAnswer: "",
         busy: false,
+        stepperTimers: [],
+    };
+
+    const STEPPER_MESSAGES = {
+        1: "Reading your request…",
+        2: "Running flight, hotel and transport agents in parallel…",
+        3: "Checking budget and planning retries…",
+        4: "Final checks before your approval…",
     };
 
     const AGENT_LABELS = {
@@ -59,10 +67,90 @@
         $("sendBtn").disabled = busy;
         $("btnLoader").classList.toggle("hidden", !busy);
         $("btnText").textContent = busy ? "Agents working…" : "Generate options";
-        ["approveBtn", "cheaperBtn", "recheckBtn", "copyBtn", "downloadBtn"].forEach((id) => {
+        ["approveBtn", "cheaperBtn", "recheckBtn", "copyBtn", "downloadBtn", "stickyApproveBtn"].forEach((id) => {
             const el = $(id);
             if (el) el.disabled = busy;
         });
+        document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
+            chip.disabled = busy;
+        });
+    }
+
+    /* ------------------------------------------------------------ stepper */
+
+    function clearStepperTimers() {
+        state.stepperTimers.forEach((timer) => clearTimeout(timer));
+        state.stepperTimers = [];
+    }
+
+    function paintStepper(activeStep, error) {
+        document.querySelectorAll("#agentStepper .step").forEach((item) => {
+            const stepNo = Number(item.dataset.step);
+            const done = !error && stepNo < activeStep;
+            item.classList.toggle("done", done);
+            item.classList.toggle("active", !error && stepNo === activeStep);
+            item.classList.toggle("error", !!error && stepNo === activeStep);
+            const bullet = item.querySelector(".step-bullet");
+            if (bullet) bullet.textContent = done ? "✓" : String(stepNo);
+        });
+    }
+
+    function startStepper(kind) {
+        clearStepperTimers();
+        const section = $("stepperSection");
+        if (!section) return;
+        section.classList.remove("hidden");
+        const status = $("stepperStatus");
+        if (kind === "approve") {
+            paintStepper(4);
+            status.textContent = "Approved · writing your day-by-day plan…";
+            return;
+        }
+        if (kind === "resume") {
+            paintStepper(3);
+            status.textContent = STEPPER_MESSAGES[3];
+            state.stepperTimers.push(setTimeout(() => {
+                if (state.busy) {
+                    paintStepper(4);
+                    status.textContent = STEPPER_MESSAGES[4];
+                }
+            }, 900));
+            return;
+        }
+        paintStepper(1);
+        status.textContent = STEPPER_MESSAGES[1];
+        [[650, 2], [1700, 3], [2800, 4]].forEach(([delay, stepNo]) => {
+            state.stepperTimers.push(setTimeout(() => {
+                if (state.busy) {
+                    paintStepper(stepNo);
+                    status.textContent = STEPPER_MESSAGES[stepNo];
+                }
+            }, delay));
+        });
+    }
+
+    function finishStepper(kind) {
+        clearStepperTimers();
+        const status = $("stepperStatus");
+        if (kind === "error") {
+            const active = document.querySelector("#agentStepper .step.active")
+                || document.querySelectorAll("#agentStepper .step")[0];
+            if (active) paintStepper(Number(active.dataset.step), true);
+            if (status) status.textContent = "Stopped. Check the message below.";
+            return;
+        }
+        paintStepper(5);
+        if (status) {
+            status.textContent = kind === "approval"
+                ? "All agents finished · ready for your approval"
+                : "All agents finished";
+        }
+    }
+
+    function hideStepper() {
+        clearStepperTimers();
+        const section = $("stepperSection");
+        if (section) section.classList.add("hidden");
     }
 
     function showError(message) {
@@ -145,8 +233,73 @@
 
     /* ----------------------------------------------------------- approval */
 
-    function flightCard(option) {
+    function cheapestId(items, valueFn) {
+        let bestId = null;
+        let best = Infinity;
+        (items || []).forEach((item) => {
+            const value = Number(valueFn(item));
+            if (Number.isFinite(value) && value > 0 && value < best) {
+                best = value;
+                bestId = item.id;
+            }
+        });
+        return bestId;
+    }
+
+    function bestHotelValueId(hotels) {
+        if (!hotels || hotels.length < 2) return null;
+        const cheapest = hotels.find((hotel) => hotel.id === cheapestId(hotels, (item) => item.total_price));
+        if (!cheapest) return null;
+        const baseCost = Number(cheapest.total_price) || 0;
+        const baseRating = Number(cheapest.rating) || Number(cheapest.stars) || 3;
+        let bestId = null;
+        let best = 0;
+        hotels.forEach((hotel) => {
+            if (hotel.id === cheapest.id) return;
+            const cost = Number(hotel.total_price) || 0;
+            const rating = Number(hotel.rating) || Number(hotel.stars) || baseRating;
+            const extraCost = cost - baseCost;
+            const extraRating = rating - baseRating;
+            if (extraCost <= 0 || extraRating <= 0) return;
+            const score = extraRating / extraCost;
+            if (score > best) {
+                best = score;
+                bestId = hotel.id;
+            }
+        });
+        return bestId;
+    }
+
+    function bestTransportValueId(transports) {
+        if (!transports || transports.length < 2) return null;
+        const costs = transports.map((option) => Number(option.total_cost) || 0).filter((cost) => cost > 0);
+        if (!costs.length) return null;
+        const minCost = Math.min(...costs);
+        const durations = transports
+            .map((option) => Number(option.total_duration_minutes) || 0)
+            .filter((minutes) => minutes > 0);
+        const minDuration = durations.length ? Math.min(...durations) : 0;
+        let bestId = null;
+        let best = Infinity;
+        transports.forEach((option) => {
+            const cost = Number(option.total_cost) || 0;
+            if (cost <= 0) return;
+            let score = cost / minCost;
+            const minutes = Number(option.total_duration_minutes) || 0;
+            if (minDuration > 0 && minutes > 0) score += (minutes / minDuration) * 0.8;
+            if (score < best) {
+                best = score;
+                bestId = option.id;
+            }
+        });
+        return bestId;
+    }
+
+    function flightCard(option, flights) {
         const tags = [];
+        if (option.id === cheapestId(flights, (item) => item.price)) {
+            tags.push(`<span class="tag cheapest">Cheapest</span>`);
+        }
         if (option.tier) tags.push(`<span class="tag">${esc(option.tier)}</span>`);
         if (option.refundable) tags.push(`<span class="tag">Refundable</span>`);
         tags.push(option.source !== "estimate"
@@ -162,8 +315,14 @@
         </label>`;
     }
 
-    function hotelCard(option) {
+    function hotelCard(option, hotels) {
         const tags = [];
+        if (option.id === cheapestId(hotels, (item) => item.total_price)) {
+            tags.push(`<span class="tag cheapest">Cheapest</span>`);
+        }
+        if (option.id === bestHotelValueId(hotels)) {
+            tags.push(`<span class="tag value">Best value</span>`);
+        }
         if (option.tier) tags.push(`<span class="tag">${esc(option.tier)}</span>`);
         tags.push(option.source !== "estimate"
             ? `<span class="tag live">live price</span>`
@@ -190,11 +349,15 @@
         return `<div class="transport-detail">${esc(text)}</div>`;
     }
 
-    function transportCard(option) {
+    function transportCard(option, transports) {
         const cur = (state.approval && state.approval.trip && state.approval.trip.currency) || "INR";
         const tags = [];
-        if (option.cheapest) tags.push(`<span class="tag live">cheapest</span>`);
-        if (option.fastest) tags.push(`<span class="tag">fastest</span>`);
+        if (option.cheapest) tags.push(`<span class="tag cheapest">Cheapest</span>`);
+        if (option.fastest) tags.push(`<span class="tag fastest">Fastest</span>`);
+        const bestValue = bestTransportValueId(transports);
+        if (bestValue && option.id === bestValue) {
+            tags.push(`<span class="tag value">Best value</span>`);
+        }
         const liveLeg = (option.legs || []).some((leg) => leg.live);
         if (liveLeg) tags.push(`<span class="tag live">live outbound fare</span>`);
         if ((option.legs || []).some((leg) => leg.return_estimated)) {
@@ -255,6 +418,12 @@
         });
     }
 
+    function hideSticky() {
+        const sticky = $("stickySummary");
+        if (sticky) sticky.classList.add("hidden", "tight", "over");
+        document.body.classList.remove("has-sticky");
+    }
+
     function updateTotals() {
         const approval = state.approval;
         if (!approval) return;
@@ -302,6 +471,13 @@
             ? "road transfer only"
             : (transport ? "round trip" : "not selected");
 
+        const transportSpend = flightInTotal + transportInTotal;
+        const scale = Math.max(budget, total, 1);
+        const transportPct = (transportSpend / scale) * 100;
+        const hotelPct = (hotelCost / scale) * 100;
+        const bufferPct = total <= budget ? (Math.max(budget - total, 0) / scale) * 100 : 0;
+        const overPct = total > budget ? ((total - budget) / scale) * 100 : 0;
+
         $("budgetSummary").innerHTML = `
             <div class="budget-cell">
                 <div class="label">Budget</div>
@@ -325,9 +501,36 @@
                 <div class="value">${money(total, currency)}</div>
                 <div class="meta">${esc(verdict)} · ${pct.toFixed(0)}% used</div>
             </div>
-            <div class="budget-bar ${cls}" style="grid-column: 1 / -1;">
-                <div style="width: ${Math.min(pct, 100).toFixed(1)}%"></div>
+            <div class="budget-bar segmented ${cls}" style="grid-column: 1 / -1;" role="img" aria-label="Budget split: transport ${money(transportSpend, currency)}, hotel ${money(hotelCost, currency)}, remaining ${money(Math.max(remaining, 0), currency)}">
+                ${transportPct > 0 ? `<div class="seg transport" style="width: ${transportPct.toFixed(2)}%"></div>` : ""}
+                ${hotelPct > 0 ? `<div class="seg hotel" style="width: ${hotelPct.toFixed(2)}%"></div>` : ""}
+                ${bufferPct > 0 ? `<div class="seg buffer" style="width: ${bufferPct.toFixed(2)}%"></div>` : ""}
+                ${overPct > 0 ? `<div class="seg overflow" style="width: ${overPct.toFixed(2)}%"></div>` : ""}
+            </div>
+            <div class="budget-legend" style="grid-column: 1 / -1;">
+                <span class="legend-item"><span class="dot transport"></span>Transport <strong>${money(transportSpend, currency)}</strong></span>
+                <span class="legend-item"><span class="dot hotel"></span>Hotel <strong>${money(hotelCost, currency)}</strong></span>
+                <span class="legend-item"><span class="dot buffer"></span>${total <= budget ? "Buffer for food &amp; activities" : "Buffer used"} <strong>${money(Math.max(remaining, 0), currency)}</strong></span>
+                ${total > budget ? `<span class="legend-item"><span class="dot overflow"></span>Over budget <strong>${money(total - budget, currency)}</strong></span>` : ""}
             </div>`;
+
+        const sticky = $("stickySummary");
+        if (sticky) {
+            const flightPick = flight && !(transport && mode && mode !== "flight")
+                ? `${flight.airline} ${flight.flight_number}`
+                : "";
+            const picks = [
+                transport ? (transport.label || mode || "Transport") : null,
+                hotel ? hotel.name : null,
+                flightPick || null,
+            ].filter(Boolean).join(" · ");
+            sticky.classList.remove("hidden", "tight", "over");
+            if (cls) sticky.classList.add(cls);
+            $("stickyPicks").textContent = picks || "Choose your options";
+            $("stickyTotal").textContent = money(total, currency);
+            $("stickyBudget").textContent = `${verdict} · of ${money(budget, currency)}`;
+            document.body.classList.add("has-sticky");
+        }
     }
 
     function renderRouteMap(option) {
@@ -410,16 +613,16 @@
         $("budgetInput").value = trip.budget != null ? Math.round(Number(trip.budget)) : "";
 
         $("flightOptions").innerHTML = flights.length
-            ? flights.map(flightCard).join("")
+            ? flights.map((option) => flightCard(option, flights)).join("")
             : `<p class="muted">No flight options found.</p>`;
         $("hotelOptions").innerHTML = hotels.length
-            ? hotels.map(hotelCard).join("")
+            ? hotels.map((option) => hotelCard(option, hotels)).join("")
             : `<p class="muted">No hotel options found.</p>`;
 
         const transportBox = $("transportOptions");
         if (transportBox) {
             transportBox.innerHTML = transports.length
-                ? transports.map(transportCard).join("")
+                ? transports.map((option) => transportCard(option, transports)).join("")
                 : `<p class="muted">No transport options found.</p>`;
         }
 
@@ -483,14 +686,167 @@
         }
     }
 
+    function activityCard(li) {
+        const clone = li.cloneNode(true);
+        const strong = clone.querySelector("strong");
+        let label = "";
+        if (strong) {
+            const strongText = strong.textContent.trim().replace(/:$/, "");
+            if (/^(Morning|Afternoon|Evening|Daily spend|Route note)$/i.test(strongText)) {
+                label = strongText;
+                strong.remove();
+            }
+        }
+        let html = clone.innerHTML.trim();
+        if (label) {
+            html = html.replace(/^\s*[:—–-]\s*/, "");
+        } else {
+            const plain = clone.textContent.trim().match(/^(Morning|Afternoon|Evening|Daily spend|Route note)\s*:\s*/i);
+            if (plain) {
+                label = plain[1];
+                html = esc(clone.textContent.trim().slice(plain[0].length));
+            }
+        }
+        if (!label) {
+            return `<div class="activity-card"><div class="activity-text">${clone.innerHTML}</div></div>`;
+        }
+        const key = label.toLowerCase();
+        let cls = key;
+        let icon = "";
+        let text = label;
+        if (key === "morning") { icon = "🌅"; text = "Morning"; }
+        else if (key === "afternoon") { icon = "☀️"; text = "Afternoon"; }
+        else if (key === "evening") { icon = "🌙"; text = "Evening"; }
+        else if (key === "daily spend") { cls = "spend"; icon = "💰"; text = "Daily spend"; }
+        else if (key === "route note") { cls = "note"; icon = "🧭"; text = "Route note"; }
+        return `<div class="activity-card">
+            <span class="activity-badge ${cls}">${icon} ${esc(text)}</span>
+            <div class="activity-text">${html || esc(clone.textContent.trim())}</div>
+        </div>`;
+    }
+
+    function enhanceItinerary(root) {
+        const section = Array.from(root.querySelectorAll(".plan-section")).find((item) => {
+            const heading = item.querySelector("h2");
+            return heading && /day[- ]by[- ]day|itinerary/i.test(heading.textContent || "");
+        });
+        if (!section) return;
+        const h2 = section.querySelector("h2");
+        const days = [];
+        let current = null;
+        Array.from(section.childNodes).forEach((node) => {
+            if (node === h2) return;
+            if (node.nodeType === 8) return;
+            if (node.nodeType === 3 && !node.textContent.trim()) return;
+            if (node.nodeType === 1 && node.tagName === "H3" && /^\s*Day\s+\d+/i.test(node.textContent || "")) {
+                current = { heading: node, title: node.textContent.trim(), nodes: [] };
+                days.push(current);
+                return;
+            }
+            if (current) current.nodes.push(node);
+        });
+        if (!days.length) return;
+
+        const tabs = document.createElement("div");
+        tabs.className = "day-tabs";
+        tabs.setAttribute("role", "tablist");
+        tabs.setAttribute("aria-label", "Itinerary days");
+        const panels = document.createElement("div");
+        panels.className = "day-panels";
+
+        days.forEach((day, index) => {
+            if (day.heading.parentNode === section) section.removeChild(day.heading);
+            day.nodes.forEach((node) => { if (node.parentNode === section) section.removeChild(node); });
+
+            const dayNumber = (day.title.match(/^Day\s+(\d+)/i) || [null, index + 1])[1];
+            const tab = document.createElement("button");
+            tab.type = "button";
+            tab.className = `day-tab${index === 0 ? " active" : ""}`;
+            tab.id = `day-tab-${index}`;
+            tab.setAttribute("role", "tab");
+            tab.setAttribute("aria-selected", index === 0 ? "true" : "false");
+            tab.setAttribute("aria-controls", `day-panel-${index}`);
+            tab.title = day.title;
+            tab.textContent = `Day ${dayNumber}`;
+            tabs.appendChild(tab);
+
+            const panel = document.createElement("article");
+            panel.className = `day-panel${index === 0 ? " active" : ""}`;
+            panel.id = `day-panel-${index}`;
+            panel.setAttribute("role", "tabpanel");
+            panel.setAttribute("aria-labelledby", tab.id);
+
+            const heading = document.createElement("h3");
+            heading.className = "day-heading";
+            heading.textContent = day.title;
+            panel.appendChild(heading);
+
+            const grid = document.createElement("div");
+            grid.className = "activity-grid";
+            const extra = document.createElement("div");
+            extra.className = "day-extra";
+
+            day.nodes.forEach((node) => {
+                if (node.nodeType === 1 && (node.tagName === "UL" || node.tagName === "OL")) {
+                    Array.from(node.children).forEach((li) => {
+                        if (li.tagName !== "LI") return;
+                        const holder = document.createElement("div");
+                        holder.innerHTML = activityCard(li);
+                        while (holder.firstChild) grid.appendChild(holder.firstChild);
+                    });
+                } else if (node.nodeType === 1) {
+                    extra.appendChild(node);
+                } else if (node.nodeType === 3 && node.textContent.trim()) {
+                    const p = document.createElement("p");
+                    p.textContent = node.textContent;
+                    extra.appendChild(p);
+                }
+            });
+            if (grid.childNodes.length) panel.appendChild(grid);
+            if (extra.childNodes.length) panel.appendChild(extra);
+            panels.appendChild(panel);
+        });
+
+        const tabButtons = Array.from(tabs.querySelectorAll(".day-tab"));
+        const panelNodes = Array.from(panels.querySelectorAll(".day-panel"));
+        const activate = (index) => {
+            tabButtons.forEach((button, i) => {
+                const on = i === index;
+                button.classList.toggle("active", on);
+                button.setAttribute("aria-selected", on ? "true" : "false");
+                button.tabIndex = on ? 0 : -1;
+                panelNodes[i].classList.toggle("active", on);
+            });
+        };
+        tabButtons.forEach((button, index) => {
+            button.tabIndex = index === 0 ? 0 : -1;
+            button.addEventListener("click", () => activate(index));
+            button.addEventListener("keydown", (event) => {
+                if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+                event.preventDefault();
+                const next = (index + (event.key === "ArrowRight" ? 1 : -1) + tabButtons.length) % tabButtons.length;
+                activate(next);
+                tabButtons[next].focus();
+            });
+        });
+
+        section.appendChild(tabs);
+        section.appendChild(panels);
+    }
+
     function renderResult(data) {
         state.threadId = data.thread_id || state.threadId;
         state.lastAnswer = data.answer || "";
+        hideStepper();
+        hideSticky();
 
         const box = $("resultBox");
         box.innerHTML = renderMarkdown(state.lastAnswer);
         if (!box.querySelector(".raw-markdown")) {
-            try { groupPlanSections(box); } catch (_) { /* keep flat markup */ }
+            try {
+                groupPlanSections(box);
+                enhanceItinerary(box);
+            } catch (_) { /* keep flat markup */ }
         }
 
         const bits = [];
@@ -540,18 +896,24 @@
         state.selectedHotel = null;
         state.selectedTransport = null;
         state.lastAnswer = "";
+        hideSticky();
         $("approvalSection").classList.add("hidden");
         $("resultSection").classList.add("hidden");
         $("traceSection").classList.add("hidden");
         setBusy(true);
+        startStepper("plan");
         try {
             const data = await api("/api/travel", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ message }),
             });
+            if (data.status === "awaiting_approval") finishStepper("approval");
+            else if (data.status === "completed") finishStepper("result");
+            else finishStepper("error");
             handleResponse(data);
         } catch (error) {
+            finishStepper("error");
             showError(error.message || "Network error. Please try again.");
         } finally {
             setBusy(false);
@@ -562,6 +924,7 @@
         if (state.busy || !state.threadId) return;
         clearError();
         setBusy(true);
+        startStepper(decision.action === "approve" ? "approve" : "resume");
         try {
             const data = await api(`/api/travel/${encodeURIComponent(state.threadId)}/resume`, {
                 method: "POST",
@@ -570,12 +933,15 @@
             });
             renderTrace(data);
             if (data.status === "awaiting_approval") {
+                finishStepper("approval");
                 renderApproval(data);
                 $("approvalSection").scrollIntoView({ behavior: "smooth", block: "start" });
             } else {
+                finishStepper(data.status === "completed" ? "result" : "error");
                 handleResponse(data);
             }
         } catch (error) {
+            finishStepper("error");
             showError(error.message || "Could not resume this trip.");
         } finally {
             setBusy(false);
@@ -612,6 +978,8 @@
         if (state.busy) return;
         clearError();
         setBusy(true);
+        hideSticky();
+        hideStepper();
         try {
             const data = await api(`/api/trips/${encodeURIComponent(tripId)}`);
             state.approval = null;
@@ -646,13 +1014,14 @@
         });
         document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
             chip.addEventListener("click", () => {
+                if (state.busy) return;
                 $("userInput").value = chip.dataset.prompt || "";
-                $("userInput").focus();
+                sendMessage();
             });
         });
 
-        $("approveBtn").addEventListener("click", () => {
-            if (!state.approval) return;
+        function approveSelection() {
+            if (!state.approval || state.busy) return;
             if (!state.selectedFlight && !state.selectedHotel) {
                 showError("Select at least one flight or hotel option to approve.");
                 return;
@@ -663,7 +1032,10 @@
                 hotel_id: state.selectedHotel,
                 transport_id: state.selectedTransport,
             });
-        });
+        }
+
+        $("approveBtn").addEventListener("click", approveSelection);
+        $("stickyApproveBtn").addEventListener("click", approveSelection);
 
         $("cheaperBtn").addEventListener("click", () => {
             resume({ action: "cheaper" });
