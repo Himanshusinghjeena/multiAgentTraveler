@@ -38,6 +38,8 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("SERPAPI_KEY", raising=False)
     monkeypatch.delenv("RAILCORE_KEY", raising=False)
     monkeypatch.delenv("UPSCRAPE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENWEATHER_API_KEY", raising=False)
+    monkeypatch.delenv("WEATHER_LOOKUP_ONLINE", raising=False)
     monkeypatch.setenv("LIVE_BUS_SCRAPER", "0")
     backend.reset_graph()
     airports.clear_dynamic_cache()

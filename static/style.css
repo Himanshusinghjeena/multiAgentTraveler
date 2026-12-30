@@ -1856,3 +1856,109 @@ body.has-sticky {
         color: #111;
     }
 }
+
+/* ---------------------------------------------- live weather re-planner */
+
+.weather-section {
+    margin: 4px 0 22px;
+    padding: 16px 18px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: linear-gradient(145deg, rgba(22, 32, 62, 0.78), rgba(11, 16, 34, 0.72));
+    backdrop-filter: blur(16px);
+}
+
+.weather-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+
+.weather-title {
+    font-weight: 700;
+    font-size: 0.95rem;
+    letter-spacing: 0.01em;
+}
+
+.weather-days {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.weather-day {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 112px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--surface-3);
+    transition: transform 0.18s ease, border-color 0.18s ease;
+}
+
+.weather-day:hover {
+    transform: translateY(-2px);
+    border-color: var(--border-strong);
+}
+
+.weather-day.alert {
+    border-color: rgba(255, 182, 92, 0.55);
+    background: linear-gradient(160deg, rgba(255, 182, 92, 0.16), rgba(255, 107, 122, 0.08));
+    box-shadow: 0 0 0 1px rgba(255, 182, 92, 0.12) inset;
+}
+
+.weather-day-name {
+    font-size: 0.72rem;
+    color: var(--muted);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.weather-icon {
+    font-size: 1.3rem;
+    line-height: 1.2;
+}
+
+.weather-temp {
+    font-size: 0.82rem;
+    font-weight: 600;
+}
+
+.weather-rain {
+    font-size: 0.76rem;
+    color: var(--muted);
+}
+
+.weather-day.alert .weather-rain {
+    color: var(--warn);
+    font-weight: 700;
+}
+
+.weather-note {
+    margin: 12px 0 0;
+    font-size: 0.84rem;
+    color: var(--muted);
+    line-height: 1.5;
+}
+
+.replan-btn {
+    margin-top: 12px;
+    border-color: rgba(255, 182, 92, 0.45);
+    color: #ffe3b8;
+}
+
+.replan-btn:hover:not(:disabled) {
+    background: rgba(255, 182, 92, 0.14);
+    border-color: rgba(255, 182, 92, 0.75);
+}
+
+@media print {
+    .weather-section {
+        display: none !important;
+    }
+}

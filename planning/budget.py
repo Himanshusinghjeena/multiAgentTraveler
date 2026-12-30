@@ -57,6 +57,9 @@ class BudgetReport:
     suggestions: list[str] = field(default_factory=list)
     iteration: int = 0
     missing: list[str] = field(default_factory=list)
+    travelers: int = 1
+    rooms: int = 1
+    per_person_total: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -70,6 +73,8 @@ def evaluate(
     *,
     transport: dict | None = None,
     iteration: int = 0,
+    travelers: int = 1,
+    rooms: int = 1,
 ) -> BudgetReport:
     """Grade one flight + hotel + transport mode combination against the budget.
 
@@ -112,6 +117,8 @@ def evaluate(
     if hotel is None:
         missing.append("hotel")
 
+    travelers = max(1, int(travelers or 1))
+    rooms = max(1, int(rooms or 1))
     total = (flight_cost if flight_used else 0.0) + hotel_cost + transport_cost
     remaining = budget - total
     used_pct = (total / budget * 100.0) if budget > 0 else 0.0
@@ -153,6 +160,14 @@ def evaluate(
             f"({money(remaining)} left for food and activities)."
         )
 
+    group_note = ""
+    if travelers > 1:
+        group_note = (
+            f" For {travelers} travellers ({rooms} room(s)): "
+            f"{money(total / travelers)} per person."
+        )
+        message += group_note
+
     return BudgetReport(
         budget=budget,
         currency=currency,
@@ -170,6 +185,9 @@ def evaluate(
         suggestions=suggestions,
         iteration=iteration,
         missing=missing,
+        travelers=travelers,
+        rooms=rooms,
+        per_person_total=round(total / travelers, 2),
     )
 
 

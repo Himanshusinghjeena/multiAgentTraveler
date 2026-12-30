@@ -111,6 +111,42 @@ def live_bus_scraper() -> bool:
     return os.getenv("LIVE_BUS_SCRAPER", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+def openweather_api_key() -> str:
+    """OpenWeatherMap key for the in-trip weather re-planner (free tier works)."""
+    return os.getenv("OPENWEATHER_API_KEY", "").strip()
+
+
+def weather_online() -> bool:
+    """Allow online weather lookups.
+
+    OpenWeatherMap is used when ``OPENWEATHER_API_KEY`` is set; otherwise the
+    key-free Open-Meteo forecast API is used. Set ``WEATHER_LOOKUP_ONLINE=0``
+    (or ``ROUTE_LOOKUP_ONLINE=0``) to turn forecasts and re-planning off.
+    """
+    if os.getenv("WEATHER_LOOKUP_ONLINE") is not None:
+        enabled = os.getenv("WEATHER_LOOKUP_ONLINE", "1").strip().lower() not in ("0", "false", "no", "off")
+    else:
+        enabled = route_lookup_online()
+    return enabled
+
+
+def weather_provider() -> str | None:
+    """Which weather source to use: openweathermap, open-meteo or None."""
+    if not weather_online():
+        return None
+    if openweather_api_key():
+        return "openweathermap"
+    return "open-meteo"
+
+
+def weather_rain_threshold() -> int:
+    """Rain probability (%) from which a day gets an outdoor-plan alert."""
+    try:
+        return max(1, min(100, int(os.getenv("WEATHER_RAIN_THRESHOLD", "50"))))
+    except ValueError:
+        return 50
+
+
 def route_lookup_online() -> bool:
     """Use OSRM/Nominatim (OpenStreetMap) for road routes and town lookups.
 

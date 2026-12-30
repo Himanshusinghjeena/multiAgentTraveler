@@ -77,6 +77,24 @@ def _source_label(option: dict | None) -> str:
     return "estimated price" if option.get("source") == "estimate" else "live provider price"
 
 
+def _rainy_days(state: dict[str, Any]) -> set[int]:
+    replan = state.get("replan") or {}
+    return {int(day) for day in (replan.get("days") or [])}
+
+
+def _replan_block(state: dict[str, Any]) -> str:
+    replan = state.get("replan") or {}
+    if not replan:
+        return ""
+    return f"\nLive re-plan: {replan.get('summary') or 'bad weather on some days.'}\n"
+
+
+def _replan_reason(replan: dict[str, Any]) -> str:
+    days = replan.get("days") or []
+    labels = ", ".join(f"Day {int(day) + 1}" for day in days)
+    return str(replan.get("summary") or f"Rain risk on {labels}").strip()
+
+
 def _stops_text(stops: int) -> str:
     if stops <= 0:
         return "non-stop"
@@ -86,11 +104,16 @@ def _stops_text(stops: int) -> str:
 def _flight_line(flight: dict | None, currency: str) -> str:
     if not flight:
         return "No flight selected"
+    travelers = max(1, int(flight.get("travelers") or 1))
+    group = ""
+    if travelers > 1:
+        per_person = flight.get("price_per_person") or round(float(flight["price"]) / travelers)
+        group = f" for {travelers} travellers ({format_money(per_person, currency)} per person)"
     return (
         f"{flight.get('airline')} {flight.get('flight_number')} "
         f"({flight.get('origin')} -> {flight.get('destination')}), "
         f"departs {flight.get('depart_time', '-')}, {_stops_text(int(flight.get('stops', 0)))}, "
-        f"{flight.get('duration', '-')}, round trip {format_money(flight['price'], currency)} "
+        f"{flight.get('duration', '-')}, round trip{group} {format_money(flight['price'], currency)} "
         f"({_source_label(flight)})"
     )
 
@@ -100,10 +123,21 @@ def _hotel_line(hotel: dict | None, currency: str) -> str:
         return "No hotel selected"
     stars = f"{hotel.get('stars')}-star, " if hotel.get("stars") else ""
     rating = f"rating {hotel.get('rating')}/5, " if hotel.get("rating") else ""
+    rooms = max(1, int(hotel.get("rooms") or 1))
+    rooms_text = f", {rooms} room(s)" if rooms > 1 else ""
     return (
         f"{hotel.get('name')} ({stars}{rating}area: {hotel.get('area', '-')}), "
-        f"{hotel.get('nights')} night(s) at {format_money(hotel.get('price_per_night', 0), currency)}"
+        f"{hotel.get('nights')} night(s){rooms_text} at {format_money(hotel.get('price_per_night', 0), currency)}"
         f"/night, total {format_money(hotel['total_price'], currency)} ({_source_label(hotel)})"
+    )
+
+
+def _group_line(trip: TripRequest, currency: str) -> str:
+    if trip.travelers <= 1 and trip.persona == "solo":
+        return ""
+    return (
+        f"- Group: {trip.travelers} traveller(s) ({trip.persona}), {trip.rooms} room(s), "
+        f"about {format_money(trip.budget / max(trip.travelers, 1), currency)} budget per person\n"
     )
 
 
@@ -131,17 +165,37 @@ def build_itinerary_prompt(state: dict[str, Any]) -> tuple[str, str]:
             f"- Route stops (in order): {_route_label(trip)} "
             f"(stopovers: {', '.join(trip.stopovers)})\n"
         )
+    geo_block = ""
+    geo_plan = state.get("geo_plan") or {}
+    if geo_plan.get("days"):
+        geo_lines = [
+            "Geo-clustered day plan (keep each day inside its zone; never move a stop to another day):"
+        ]
+        for day in geo_plan["days"]:
+            names = ", ".join(
+                f"{entry['name']}{' (indoor)' if entry.get('indoor') else ''}"
+                for entry in day.get("attractions") or []
+            )
+            geo_lines.append(
+                f"- Day {day['day']} — {day['stop']} · zone: {day['zone']} "
+                f"(radius {day['radius_km']} km): {names}"
+            )
+        geo_block = "\n".join(geo_lines) + "\n\n"
+        system += (
+            " Follow the geo-clustered day plan: each day stays in its own zone; "
+            "do not put a spot from one day's zone on another day."
+        )
     user = f"""Plan a {trip.days}-day trip from {trip.origin_city} to {_destination_label(trip)}, {trip.destination_country}.
 
 Trip facts:
-{stop_line}- Dates: {trip.start_date} to {trip.end_date} ({trip.days} days, {trip.nights} nights)
+{stop_line}{_group_line(trip, currency)}- Dates: {trip.start_date} to {trip.end_date} ({trip.days} days, {trip.nights} nights)
 - Budget: {format_money(trip.budget, currency)}
 - Flight: {_flight_line(flight, currency)}
 - Hotel: {_hotel_line(hotel, currency)}
 - Budget check: {report.get('message', '')}
 - Money left for food, local travel and activities: {format_money(remaining, currency)} (about {format_money(daily, currency)} per day)
 
-Write the itinerary as Markdown:
+{geo_block}Write the itinerary as Markdown:
 - One section per day: "### Day N — <weekday, date> · <short theme>".
 - Day 1: arrival, airport transfer, hotel check-in, light evening plan.
 - Last day: check-out and airport transfer for the return flight.
@@ -150,6 +204,16 @@ Write the itinerary as Markdown:
 - Do not repeat flight, hotel or budget tables; those are added separately.
 - The flight arrives at airport {trip.destination_iata}. If {trip.destination_city} is a hill town or a different city, include the road transfer from that airport.
 - Destination tips must be realistic for {trip.destination_city}. If a price is estimated, call it an estimate."""
+    replan = state.get("replan") or {}
+    if replan:
+        day_labels = ", ".join(f"Day {int(day) + 1}" for day in replan.get("days") or [])
+        user += (
+            f"\n\nLIVE RE-PLAN — bad weather on {day_labels}: {replan.get('summary', '')}\n"
+            "On those days, remove outdoor treks, day trips and long walks. Replace them with "
+            "indoor ideas: cafés, museums, galleries, local markets, craft workshops, temples "
+            "or a cooking class near the hotel. Keep the day compact with short travel. "
+            "Add one short line at the end of those days that says the plan changed for the rain."
+        )
     if trip.stopovers:
         system += (
             " This is a multi-stop trip. Split the days across the stops in visit order "
@@ -184,6 +248,9 @@ def fallback_itinerary(state: dict[str, Any]) -> str:
     stops = _trip_stops(trip)
     multi = len(stops) > 1
     day_stops = _day_stops(trip.days, stops)
+    rainy_days = _rainy_days(state)
+    geo_plan = state.get("geo_plan") or {}
+    geo_days = {int(day["day"]): day for day in geo_plan.get("days") or []}
     mode = str(report.get("transport_mode") or "")
     transport_label = report.get("transport_label") or mode
 
@@ -200,8 +267,18 @@ def fallback_itinerary(state: dict[str, Any]) -> str:
         stay_area = area if at_main_dest else stop
         stop_changed = multi and prev_stop is not None and prev_stop.lower() != stop.lower()
         day_tag = f" · {stop}" if multi else ""
+        is_rainy = index in rainy_days
+        geo_day = geo_days.get(index + 1) or {}
+        geo_attr = list(geo_day.get("attractions") or [])
+        geo_zone = geo_day.get("zone") or ""
+        if is_rainy:
+            indoor = [entry for entry in geo_attr if entry.get("indoor")]
+            if indoor:
+                geo_attr = indoor
+            elif geo_attr:
+                geo_attr = []  # no indoor stop in the zone: use generic indoor ideas
         if index == 0:
-            theme = "Arrival"
+            theme = "Arrival · rain plan" if is_rainy else "Arrival"
             airline = (
                 f"{flight.get('airline')} {flight.get('flight_number')}"
                 if flight else "your flight"
@@ -209,29 +286,71 @@ def fallback_itinerary(state: dict[str, Any]) -> str:
             lines.append(f"### Day 1 — {header_date} · {theme}{day_tag}")
             if multi:
                 lines.append(f"- **Afternoon:** Arrive at {stop} (nearest airport {trip.destination_iata}) on {airline}. Take the transfer to {stay_name} and check in.")
-                lines.append(f"- **Evening:** Easy walk around {stay_area}, then dinner nearby.")
+                evening_line = (
+                    f"Coffee and dinner at an indoor café near {stay_area} while it rains."
+                    if is_rainy else
+                    (f"Easy walk around {stay_area} and visit {geo_attr[0]['name']}, then dinner nearby."
+                     if geo_attr else f"Easy walk around {stay_area}, then dinner nearby.")
+                )
+                lines.append(f"- **Evening:** {evening_line}")
             else:
                 lines.append(f"- **Afternoon:** Arrive at {trip.destination_city} ({trip.destination_iata}) on {airline}. Take the airport transfer to {hotel_name} in {area} and check in.")
-                lines.append(f"- **Evening:** Easy walk around {area}, then dinner nearby.")
+                evening_line = (
+                    f"Coffee and dinner at an indoor café near {area} while it rains."
+                    if is_rainy else
+                    (f"Easy walk around {area} and visit {geo_attr[0]['name']}, then dinner nearby."
+                     if geo_attr else f"Easy walk around {area}, then dinner nearby.")
+                )
+                lines.append(f"- **Evening:** {evening_line}")
         elif index == trip.days - 1:
-            lines.append(f"### Day {index + 1} — {header_date} · Departure{day_tag}")
-            lines.append(f"- **Morning:** Breakfast, then explore a spot near {stay_area} that you missed earlier.")
+            lines.append(f"### Day {index + 1} — {header_date} · {'Departure · rain plan' if is_rainy else 'Departure'}{day_tag}")
+            if is_rainy:
+                morning_line = "Slow breakfast at the hotel café, then a nearby indoor market or gallery before check-out."
+            elif geo_attr:
+                morning_line = f"Visit {geo_attr[0]['name']} ({geo_zone or stay_area}), then breakfast near the hotel."
+            else:
+                morning_line = f"Breakfast, then explore a spot near {stay_area} that you missed earlier."
+            lines.append(f"- **Morning:** {morning_line}")
             if multi:
                 lines.append(f"- **Afternoon:** Check out of {stay_name} and leave for the airport ({trip.destination_iata}) in time for the return flight.")
             else:
                 lines.append(f"- **Afternoon:** Check out of {hotel_name} and leave for the airport in time for the return flight.")
             lines.append("- **Evening:** Return flight home.")
         else:
-            theme, morning, afternoon, evening = _FALLBACK_THEMES[(index - 1) % len(_FALLBACK_THEMES)]
+            if geo_attr:
+                names = [entry["name"] for entry in geo_attr]
+                theme = f"{geo_zone or 'Local zone'} · {names[0]}"
+                if is_rainy:
+                    theme = f"Rain plan · {geo_zone or 'Local zone'} · {names[0]}"
+                morning = f"Start in {geo_zone or stay_area}: visit {names[0]}."
+                if stop_changed:
+                    morning = f"Check out and travel from {prev_stop} to {stop}, check in at {stay_name}, then visit {names[0]}."
+                afternoon = (
+                    f"Stay in the same zone and visit {names[1]}." if len(names) > 1
+                    else "Lunch at a café near the zone, then browse the local market."
+                )
+                evening = (
+                    f"Visit {names[2]}, then dinner nearby in {geo_zone or stay_area}."
+                    if len(names) > 2 else "Try a local café or cooking class, then dinner nearby."
+                )
+            elif is_rainy:
+                theme = "Rain plan: indoor cafés, museums & markets"
+                morning = f"Visit a museum, gallery or indoor workshop near {stay_area}."
+                afternoon = "Lunch at a café, then browse a covered local market or craft shop."
+                evening = "Try a cooking class or a cosy café, then dinner nearby."
+            else:
+                theme, morning, afternoon, evening = _FALLBACK_THEMES[(index - 1) % len(_FALLBACK_THEMES)]
             lines.append(f"### Day {index + 1} — {header_date} · {theme}{day_tag}")
             if stop_changed:
-                lines.append(f"- **Morning:** Check out and travel from {prev_stop} to {stop}. Check in at {stay_name}.")
+                lines.append(f"- **Morning:** {morning}")
                 lines.append(f"- **Afternoon:** {afternoon}")
                 lines.append(f"- **Evening:** {evening} (in {stop})")
             else:
                 lines.append(f"- **Morning:** {morning}")
                 lines.append(f"- **Afternoon:** {afternoon}")
                 lines.append(f"- **Evening:** {evening}")
+            if is_rainy:
+                lines.append("- **Weather:** Rain risk this day — outdoor plans replaced with indoor stops.")
         if daily_budget > 0:
             lines.append(f"- **Daily spend:** about {format_money(daily_budget, currency)} for food, local travel and entry fees.")
         else:
@@ -239,6 +358,8 @@ def fallback_itinerary(state: dict[str, Any]) -> str:
         lines.append("")
     if multi:
         lines.append(f"- **Route note:** Travel between stops by road; the selected mode is {transport_label or 'shown in How to Reach'}.")
+    if state.get("replan"):
+        lines.append(f"- **Re-plan note:** {_replan_reason(state['replan'])}")
     return "\n".join(lines).strip()
 
 
@@ -258,6 +379,12 @@ def build_final_prompt(state: dict[str, Any]) -> tuple[str, str]:
     route_extra = ""
     if trip.stopovers:
         route_extra = f"\nRoute stops (in order): {_route_label(trip)}"
+    group_text = ""
+    if trip.travelers > 1 or trip.persona != "solo":
+        group_text = (
+            f"\nGroup: {trip.travelers} traveller(s) ({trip.persona}), {trip.rooms} room(s) — "
+            "show the total for the group and the per-person share in the budget check."
+        )
     mode_line = ""
     if report.get("transport_mode"):
         mode_line = (
@@ -270,10 +397,10 @@ def build_final_prompt(state: dict[str, Any]) -> tuple[str, str]:
         "travel plan in clean Markdown. Never change any price, date, flight number "
         "or hotel name that you are given. Keep estimated prices labelled as estimates."
     )
-    user = f"""Build the final travel response for the user.
+    user = f"""Build the final travel response for the user.{_replan_block(state)}
 
 User request: {trip.raw_query}
-Trip: {trip.days} days, {trip.origin_city} to {_destination_label(trip)}, {trip.start_date} to {trip.end_date}{route_extra}
+Trip: {trip.days} days, {trip.origin_city} to {_destination_label(trip)}, {trip.start_date} to {trip.end_date}{route_extra}{group_text}
 Budget: {format_money(trip.budget, currency)}
 Budget critic rounds: {iteration} automatic retry round(s). Final verdict: {report.get('verdict')}.
 {mode_line}Selected flight: {_flight_line(flight, currency)}
@@ -338,6 +465,13 @@ def fallback_final(state: dict[str, Any]) -> str:
         f"({trip.days} days, {trip.nights} nights)  "
     )
     lines.append(f"**Budget:** {format_money(trip.budget, currency)}")
+    if trip.travelers > 1 or trip.persona != "solo":
+        lines.append(
+            f"  \n**Group:** {trip.travelers} traveller(s) ({trip.persona}) · {trip.rooms} room(s)"
+        )
+    replan = state.get("replan") or {}
+    if replan:
+        lines.append(f"  \n**Live re-plan:** {_replan_reason(replan)}")
     lines.append("")
 
     lines.append("## 1. Trip Summary")
@@ -418,6 +552,12 @@ def fallback_final(state: dict[str, Any]) -> str:
             lines.append(f"| Road transfer (shared) | {format_money(transport_cost, currency)} |")
     lines.append(f"| Hotel ({trip.nights} nights) | {format_money(report.get('hotel_cost', 0), currency)} |")
     lines.append(f"| **Total** | **{format_money(report.get('total', 0), currency)}** |")
+    report_travelers = max(1, int(report.get("travelers") or trip.travelers or 1))
+    if report_travelers > 1:
+        per_person = report.get("per_person_total") or float(report.get("total", 0)) / report_travelers
+        lines.append(
+            f"| Per person ({report_travelers} travellers) | {format_money(per_person, currency)} |"
+        )
     remaining = float(report.get("remaining") or 0)
     if remaining >= 0:
         lines.append(f"| Left for food & activities | {format_money(remaining, currency)} |")
@@ -431,6 +571,11 @@ def fallback_final(state: dict[str, Any]) -> str:
     lines.append("")
 
     lines.append("## 7. Final Recommendations")
+    if replan:
+        lines.append(
+            "- Weather update: the plan for the rainy day(s) now uses indoor cafés, museums and "
+            "local markets. Check the forecast again on the morning of travel."
+        )
     if verdict == "over":
         lines.append("- The selected options exceed the budget. Pick a cheaper option or raise the budget before booking.")
     elif verdict == "tight":

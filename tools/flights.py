@@ -105,6 +105,7 @@ def _serpapi_flights(trip: TripRequest, limit: int) -> list[dict]:
         "hl": "en",
     })
     offers = list(payload.get("best_flights") or []) + list(payload.get("other_flights") or [])
+    travelers = max(1, int(getattr(trip, "travelers", 1) or 1))
     options: list[dict] = []
     seen: set[str] = set()
     for offer in offers:
@@ -112,6 +113,8 @@ def _serpapi_flights(trip: TripRequest, limit: int) -> list[dict]:
             price = float(offer.get("price"))
         except (TypeError, ValueError):
             continue
+        per_person = round(price)
+        group_price = per_person * travelers
         segments = offer.get("flights") or []
         if not segments:
             continue
@@ -138,11 +141,16 @@ def _serpapi_flights(trip: TripRequest, limit: int) -> list[dict]:
             "arrive_time": _iso_time(arr.get("time", "")),
             "duration": _minutes_duration(offer.get("total_duration")),
             "stops": max(len(segments) - 1, 0),
-            "price": round(price),
+            "price": group_price,
+            "price_per_person": per_person,
+            "travelers": travelers,
             "currency": trip.currency,
             "source": "serpapi",
             "refundable": False,
-            "note": "Round trip, 1 adult. Live Google Flights offer (via SerpApi); verify at booking.",
+            "note": (
+                f"Round trip, {travelers} traveller(s) (live fare per adult). "
+                "Live Google Flights offer (via SerpApi); verify at booking."
+            ),
         })
     options.sort(key=lambda o: o["price"])
     return options
@@ -163,15 +171,17 @@ def _synthetic_flights(trip: TripRequest, max_price: float | None, limit: int) -
     jitter = 0.94 + (seed % 13) / 100.0  # 0.94 .. 1.06
     base_usd = max(150.0, 70.0 + distance * 0.11) * jitter
     rate = _rate(trip.currency)
+    travelers = max(1, int(getattr(trip, "travelers", 1) or 1))
 
     flight_hours = max(1.5, distance / 800.0 + 0.7)
     by_key: dict[str, dict] = {}
     for index, (key, label, mult, stops, dur_mult, refundable) in enumerate(_FLIGHT_TIERS):
         airline, code = _SYNTHETIC_AIRLINES[(seed + index * 3) % len(_SYNTHETIC_AIRLINES)]
         tier_seed = _seed(seed, key)
-        price = round(base_usd * mult * rate)
+        per_person = round(base_usd * mult * rate)
         floor = max(int(round(40 * rate)), 1)  # ~40 USD minimum round-trip fare
-        price = max(int(round(price / 10.0) * 10), floor)
+        per_person = max(int(round(per_person / 10.0) * 10), floor)
+        price = per_person * travelers
         number = f"{code} {100 + (tier_seed % 800) + index * 37}"
         depart_hour = 5 + (tier_seed % 15)
         depart_minutes = (tier_seed % 4) * 15
@@ -180,7 +190,7 @@ def _synthetic_flights(trip: TripRequest, max_price: float | None, limit: int) -
         duration_minutes = int(round(flight_hours * dur_mult * 60))
         duration = f"{duration_minutes // 60}h {duration_minutes % 60:02d}m"
         by_key[key] = {
-            "id": _option_id(airline, number, price),
+            "id": _option_id(airline, number, per_person),
             "airline": airline,
             "flight_number": number,
             "origin": trip.origin_iata,
@@ -190,11 +200,16 @@ def _synthetic_flights(trip: TripRequest, max_price: float | None, limit: int) -
             "duration": duration,
             "stops": stops,
             "price": price,
+            "price_per_person": per_person,
+            "travelers": travelers,
             "currency": trip.currency,
             "source": "estimate",
             "tier": label,
             "refundable": refundable,
-            "note": "Round trip, 1 adult. Estimated fare (no live flight key configured).",
+            "note": (
+                f"Round trip, {travelers} traveller(s), estimated fare per adult. "
+                "Estimated fare (no live flight key configured)."
+            ),
         }
 
     if max_price is not None:

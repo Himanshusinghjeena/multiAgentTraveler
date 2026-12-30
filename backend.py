@@ -34,6 +34,7 @@ import storage
 from planning import budget as budget_rules
 from planning import writing
 from planning.parser import ParseError, TripRequest, parse_request
+from tools import clustering, weather
 from tools.flights import search_flights
 from tools.hotels import search_hotels
 from tools.llm import generate, get_llm
@@ -62,6 +63,9 @@ class TravelState(TypedDict, total=False):
     itinerary: str
     final_answer: str
     writer: str
+    weather: dict[str, Any] | None
+    replan: dict[str, Any] | None
+    geo_plan: dict[str, Any] | None
     events: Annotated[list[dict[str, Any]], operator.add]
     llm_calls: int
     status: str
@@ -126,6 +130,48 @@ def _choose_transport(
     if viable:
         return min(viable, key=lambda option: float(option.get("total_cost") or 0))
     return options[0]
+
+
+def _write_itinerary(state: dict[str, Any], llm_factory: Callable) -> tuple[str, str]:
+    """Write the day-by-day itinerary: LLM when available, template otherwise."""
+    writer = "template"
+    itinerary = ""
+    llm = None
+    try:
+        llm = llm_factory()
+    except Exception:  # noqa: BLE001
+        logger.exception("LLM factory failed; using template writer")
+    if llm is not None:
+        system, user = writing.build_itinerary_prompt(state)
+        try:
+            itinerary = generate(llm, system, user).strip()
+            writer = "llm"
+        except Exception:  # noqa: BLE001 - fall back to the template writer
+            logger.exception("itinerary LLM call failed; using template writer")
+    if not itinerary:
+        itinerary = writing.fallback_itinerary(state)
+    return itinerary, writer
+
+
+def _write_final(state: dict[str, Any], llm_factory: Callable) -> tuple[str, str]:
+    """Write the final Markdown answer: LLM when available, template otherwise."""
+    writer = "template"
+    answer = ""
+    llm = None
+    try:
+        llm = llm_factory()
+    except Exception:  # noqa: BLE001
+        logger.exception("LLM factory failed; using template writer")
+    if llm is not None:
+        system, user = writing.build_final_prompt(state)
+        try:
+            answer = generate(llm, system, user).strip()
+            writer = "llm"
+        except Exception:  # noqa: BLE001
+            logger.exception("final LLM call failed; using template writer")
+    if not answer:
+        answer = writing.fallback_final(state)
+    return answer, writer
 
 
 # --------------------------------------------------------------------------- #
@@ -260,12 +306,14 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
         report = budget_rules.evaluate(
             flight, hotel, trip.budget, trip.currency,
             transport=transport, iteration=iteration,
+            travelers=trip.travelers, rooms=trip.rooms,
         )
         event = _event(
             "budget_critic", report.verdict, report.message,
             started_at=t0, finished_at=time.time(), iteration=iteration,
             verdict=report.verdict, total=report.total, budget=report.budget,
             picked_from=picked_from, transport_mode=report.transport_mode,
+            travelers=trip.travelers,
         )
         return {"budget_report": report.to_dict(), "events": [event]}
 
@@ -347,10 +395,39 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
             )
         if recommended_transport is None and transports:
             recommended_transport = transports[0]
+        travelers = max(1, int(trip.get("travelers") or 1))
+        persona = str(trip.get("persona") or "solo")
+        rooms = max(1, int(trip.get("rooms") or 1))
+        budget_value = float(trip.get("budget") or 0)
+        if travelers == 1 and persona == "solo":
+            group_name = "1 solo traveller"
+        elif persona == "couple":
+            group_name = "couple (2)"
+        elif persona == "family":
+            group_name = f"family of {travelers}"
+        elif persona == "friends":
+            group_name = f"{travelers} friends"
+        else:
+            group_name = f"{travelers} travellers"
+        group = {
+            "travelers": travelers,
+            "persona": persona,
+            "rooms": rooms,
+            "per_person_budget": round(budget_value / travelers, 2),
+            "summary": f"{group_name} · {rooms} room(s)",
+        }
+        best_value = next((o for o in transports if o.get("best_value")), None)
+        if best_value and travelers >= 2:
+            message += (
+                f" Best value for {travelers} travellers: {best_value.get('label') or best_value.get('mode')} — "
+                f"{_money(float(best_value.get('total_cost') or 0), currency)} total "
+                f"({_money(float(best_value.get('per_person_cost') or 0), currency)} per person)."
+            )
         payload = {
             "type": "approval_request",
             "message": message,
             "trip": trip,
+            "group": group,
             "budget_report": report,
             "flights": flights,
             "hotels": hotels,
@@ -360,6 +437,7 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
                 "hotel_id": recommended_hotel["id"] if recommended_hotel else None,
                 "transport_id": recommended_transport["id"] if recommended_transport else None,
             },
+            "best_value_transport_id": best_value.get("id") if best_value else None,
             "iteration": iterations,
             "cap_reached": cap_reached,
         }
@@ -466,50 +544,45 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
 
     def itinerary_agent(state: TravelState) -> dict[str, Any]:
         t0 = time.time()
-        writer = "template"
-        itinerary = ""
-        llm = None
-        try:
-            llm = llm_factory()
-        except Exception:  # noqa: BLE001
-            logger.exception("LLM factory failed; using template writer")
-        if llm is not None:
-            system, user = writing.build_itinerary_prompt(state)
-            try:
-                itinerary = generate(llm, system, user).strip()
-                writer = "llm"
-            except Exception:  # noqa: BLE001 - fall back to the template writer
-                logger.exception("itinerary LLM call failed; using template writer")
-        if not itinerary:
-            itinerary = writing.fallback_itinerary(state)
+        trip = TripRequest(**state["trip"])
+        geo_plan = state.get("geo_plan") or clustering.plan_geo_days(trip)
+        working = dict(state)
+        working["geo_plan"] = geo_plan
+        itinerary, writer = _write_itinerary(working, llm_factory)
+        geo_note = ""
+        if geo_plan:
+            report = clustering.validate_pacing(itinerary, geo_plan)
+            if writer == "llm" and report["cross_zone_jumps"] > 0:
+                # Pacing guardrail: swap in the geo-clustered template plan.
+                itinerary = writing.fallback_itinerary(working)
+                writer = "template-geo"
+                geo_note = (
+                    f"Geo guardrail moved {report['cross_zone_jumps']} cross-zone stop(s); "
+                    "used the clustered plan"
+                )
+            else:
+                geo_note = (
+                    f"{len(geo_plan.get('days') or [])} clustered day(s), "
+                    f"max radius {geo_plan.get('max_radius_km', 0):g} km"
+                )
+        detail = f"Day-by-day itinerary written ({writer})"
+        if geo_note:
+            detail += f" · {geo_note}"
         return {
             "itinerary": itinerary,
             "writer": writer,
+            "geo_plan": geo_plan,
             "llm_calls": state.get("llm_calls", 0) + (1 if writer == "llm" else 0),
             "events": [_event(
-                "itinerary_agent", "done", f"Day-by-day itinerary written ({writer})",
+                "itinerary_agent", "done", detail,
                 started_at=t0, finished_at=time.time(), writer=writer,
+                geo_clustered=bool(geo_plan),
             )],
         }
 
     def final_agent(state: TravelState) -> dict[str, Any]:
         t0 = time.time()
-        writer = "template"
-        answer = ""
-        llm = None
-        try:
-            llm = llm_factory()
-        except Exception:  # noqa: BLE001
-            logger.exception("LLM factory failed; using template writer")
-        if llm is not None:
-            system, user = writing.build_final_prompt(state)
-            try:
-                answer = generate(llm, system, user).strip()
-                writer = "llm"
-            except Exception:  # noqa: BLE001
-                logger.exception("final LLM call failed; using template writer")
-        if not answer:
-            answer = writing.fallback_final(state)
+        answer, writer = _write_final(state, llm_factory)
         return {
             "final_answer": answer,
             "writer": writer,
@@ -696,6 +769,9 @@ def _result_payload(values: dict[str, Any], thread_id: str) -> dict[str, Any]:
         "metrics": _metrics(events),
         "llm_calls": values.get("llm_calls", 0),
         "writer": values.get("writer"),
+        "weather": values.get("weather"),
+        "replan": values.get("replan"),
+        "geo_plan": values.get("geo_plan"),
         "created_at": values.get("created_at"),
     }
 
@@ -725,11 +801,8 @@ def _finalize(graph, thread_id: str) -> dict[str, Any]:
     return payload
 
 
-def run_travel_agent(user_input: str, thread_id: str | None = None, *, graph=None) -> dict[str, Any]:
-    """Start a new trip thread. Returns the state, paused at approval or completed."""
-    graph = graph or get_graph()
-    thread_id = thread_id or f"trip_{uuid.uuid4().hex[:12]}"
-    initial: TravelState = {
+def _initial_state(user_input: str, thread_id: str) -> TravelState:
+    return {
         "thread_id": thread_id,
         "user_query": (user_input or "").strip(),
         "events": [],
@@ -742,7 +815,13 @@ def run_travel_agent(user_input: str, thread_id: str | None = None, *, graph=Non
         "max_flight_price": None,
         "max_hotel_price": None,
     }
-    graph.invoke(initial, config=_config(thread_id))
+
+
+def run_travel_agent(user_input: str, thread_id: str | None = None, *, graph=None) -> dict[str, Any]:
+    """Start a new trip thread. Returns the state, paused at approval or completed."""
+    graph = graph or get_graph()
+    thread_id = thread_id or f"trip_{uuid.uuid4().hex[:12]}"
+    graph.invoke(_initial_state(user_input, thread_id), config=_config(thread_id))
     return _finalize(graph, thread_id)
 
 
@@ -751,6 +830,181 @@ def resume_travel_agent(thread_id: str, decision: dict[str, Any], *, graph=None)
     graph = graph or get_graph()
     graph.invoke(Command(resume=decision), config=_config(thread_id))
     return _finalize(graph, thread_id)
+
+
+def stream_travel_agent(
+    user_input: str | None = None,
+    thread_id: str | None = None,
+    *,
+    decision: dict[str, Any] | None = None,
+    graph=None,
+):
+    """Yield live node events while the graph runs, then the final result.
+
+    Starts a new thread when ``decision`` is None, otherwise resumes an
+    existing paused thread. Each yield is one dict:
+
+    * ``{"type": "start", "thread_id": ...}``
+    * ``{"type": "node", "thread_id": ..., "node": name, "event": {...}}``
+    * ``{"type": "done", "thread_id": ..., "result": {...}}``
+    """
+    graph = graph or get_graph()
+    if decision is None:
+        thread_id = thread_id or f"trip_{uuid.uuid4().hex[:12]}"
+        stream_input: Any = _initial_state(user_input or "", thread_id)
+    else:
+        if not thread_id:
+            raise ValueError("thread_id is required to resume a trip.")
+        stream_input = Command(resume=decision)
+    yield {"type": "start", "thread_id": thread_id}
+    for chunk in graph.stream(stream_input, config=_config(thread_id), stream_mode="updates"):
+        if not isinstance(chunk, dict):
+            continue
+        if "__interrupt__" in chunk:
+            # human_review paused: emit the review step as a live event too.
+            interrupts = chunk.get("__interrupt__") or ()
+            payload = getattr(interrupts[0], "value", {}) if interrupts else {}
+            payload = payload if isinstance(payload, dict) else {}
+            detail = str(payload.get("message") or "Waiting for your approval")
+            yield {
+                "type": "node",
+                "thread_id": thread_id,
+                "node": "human_review",
+                "event": _event(
+                    "human_review", "awaiting", detail,
+                    iteration=int(payload.get("iteration") or 0),
+                ),
+            }
+            continue
+        for node, update in chunk.items():
+            if node == "__interrupt__":
+                continue
+            update = update if isinstance(update, dict) else {}
+            events = update.get("events") or []
+            if not events:
+                yield {"type": "node", "thread_id": thread_id, "node": node, "event": None}
+                continue
+            for event in events:
+                yield {
+                    "type": "node",
+                    "thread_id": thread_id,
+                    "node": node,
+                    "event": event,
+                }
+    yield {"type": "done", "thread_id": thread_id, "result": _finalize(graph, thread_id)}
+
+
+def weather_for_thread(thread_id: str, *, graph=None, weather_provider=None) -> dict[str, Any] | None:
+    """Day-wise weather forecast + rain alerts for a trip thread (None if unknown)."""
+    graph = graph or get_graph()
+    snapshot = graph.get_state(_config(thread_id))
+    values = snapshot.values or {}
+    if not values or not values.get("trip"):
+        return None
+    trip = TripRequest(**values["trip"])
+    if weather_provider is not None:
+        return weather_provider(trip)
+    return weather.forecast_for_trip(trip)
+
+
+def replan_for_weather(
+    thread_id: str,
+    *,
+    day: int | None = None,
+    reason: str = "rain",
+    graph=None,
+    llm_factory: Callable = get_llm,
+    weather_provider: Callable | None = None,
+) -> dict[str, Any]:
+    """In-trip re-planner: rewrite an approved plan for rain on the alert days.
+
+    Keeps the approved flights, hotel, transport and budget. Only the
+    itinerary and final answer change: outdoor activities on the rainy day(s)
+    are moved indoors. The updated plan is saved over the same trip id.
+    """
+    graph = graph or get_graph()
+    snapshot = graph.get_state(_config(thread_id))
+    values = snapshot.values or {}
+    if not values or not values.get("trip"):
+        return {"success": False, "status": "error", "error": "Trip session not found. Start a new trip."}
+    if not values.get("final_answer"):
+        return {
+            "success": False, "status": "error",
+            "error": "Approve the plan first. The re-planner updates an approved itinerary.",
+        }
+    trip = TripRequest(**values["trip"])
+    forecast = weather_provider(trip) if weather_provider is not None else weather.forecast_for_trip(trip)
+    if not forecast.get("available"):
+        return {
+            "success": False, "status": "error",
+            "error": forecast.get("message") or "Weather forecast is not available right now.",
+        }
+    days = forecast.get("days") or []
+    alerts = forecast.get("alerts") or []
+    valid = {int(item["day_index"]) for item in days}
+    if day is not None:
+        targets = [int(day)] if int(day) in valid else []
+    else:
+        targets = [int(item["day_index"]) for item in alerts]
+    targets = sorted(set(targets))
+    if not targets:
+        message = (
+            f"Day {int(day) + 1 if day is not None else '?'} is not inside the forecast window for this trip."
+            if day is not None else
+            "No rain alert in the forecast for your trip dates, so the plan stays as it is."
+        )
+        return {"success": False, "status": "error", "error": message}
+
+    day_bits: list[str] = []
+    for index in targets:
+        info = next((item for item in days if int(item["day_index"]) == index), {})
+        condition = info.get("description") or info.get("condition") or "rain"
+        day_bits.append(
+            f"Day {index + 1} ({info.get('weekday', '')} {info.get('date', '')}: "
+            f"{condition}, rain {info.get('rain_probability', 0)}%)"
+        )
+    summary = (
+        "Rain risk on " + "; ".join(day_bits)
+        + ". Outdoor activities moved indoors (cafés, museums, markets)."
+    )
+    replan = {
+        "reason": reason or "rain",
+        "days": targets,
+        "summary": summary,
+        "source": forecast.get("source"),
+        "place": forecast.get("place"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    new_values = dict(values)
+    new_values["weather"] = forecast
+    new_values["replan"] = replan
+    t0 = time.time()
+    itinerary, itinerary_writer = _write_itinerary(new_values, llm_factory)
+    new_values["itinerary"] = itinerary
+    answer, final_writer = _write_final(new_values, llm_factory)
+    new_values["final_answer"] = answer
+    new_values["writer"] = final_writer
+    new_values["status"] = "completed"
+    new_values["llm_calls"] = values.get("llm_calls", 0) + (
+        (1 if itinerary_writer == "llm" else 0) + (1 if final_writer == "llm" else 0)
+    )
+    event = _event(
+        "weather_replan", "done", summary,
+        started_at=t0, finished_at=time.time(),
+        days=targets, weather_source=forecast.get("source"),
+    )
+    new_values["events"] = list(values.get("events") or []) + [event]
+    payload = _result_payload(new_values, thread_id)
+    payload["weather"] = forecast
+    payload["replan"] = replan
+    payload["status"] = "completed"
+    payload["success"] = True
+    payload["created_at"] = values.get("created_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        storage.save_trip(payload)
+    except Exception:  # noqa: BLE001 - history is best effort
+        logger.exception("could not save re-planned trip")
+    return payload
 
 
 def get_thread_state(thread_id: str, *, graph=None) -> dict[str, Any] | None:

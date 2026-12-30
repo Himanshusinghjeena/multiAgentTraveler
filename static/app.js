@@ -14,7 +14,9 @@
         mapLayer: null,
         lastAnswer: "",
         busy: false,
-        stepperTimers: [],
+        liveTrace: { thread_id: null, events: [] },
+        maxStep: 1,
+        weather: null,
     };
 
     const STEPPER_MESSAGES = {
@@ -22,6 +24,18 @@
         2: "Running flight, hotel and transport agents in parallel…",
         3: "Checking budget and planning retries…",
         4: "Final checks before your approval…",
+    };
+
+    const NODE_STEPS = {
+        parse_request: 1,
+        flight_agent: 2,
+        hotel_agent: 2,
+        transport_agent: 2,
+        tighten: 3,
+        budget_critic: 3,
+        human_review: 4,
+        itinerary_agent: 4,
+        final_agent: 4,
     };
 
     const AGENT_LABELS = {
@@ -34,6 +48,7 @@
         human_review: "Human review",
         itinerary_agent: "Itinerary agent",
         final_agent: "Final answer",
+        weather_replan: "Weather re-planner",
     };
 
     /* ------------------------------------------------------------ helpers */
@@ -67,7 +82,7 @@
         $("sendBtn").disabled = busy;
         $("btnLoader").classList.toggle("hidden", !busy);
         $("btnText").textContent = busy ? "Agents working…" : "Generate options";
-        ["approveBtn", "cheaperBtn", "recheckBtn", "copyBtn", "downloadBtn", "stickyApproveBtn"].forEach((id) => {
+        ["approveBtn", "cheaperBtn", "recheckBtn", "copyBtn", "downloadBtn", "stickyApproveBtn", "replanBtn"].forEach((id) => {
             const el = $(id);
             if (el) el.disabled = busy;
         });
@@ -77,11 +92,6 @@
     }
 
     /* ------------------------------------------------------------ stepper */
-
-    function clearStepperTimers() {
-        state.stepperTimers.forEach((timer) => clearTimeout(timer));
-        state.stepperTimers = [];
-    }
 
     function paintStepper(activeStep, error) {
         document.querySelectorAll("#agentStepper .step").forEach((item) => {
@@ -96,41 +106,49 @@
     }
 
     function startStepper(kind) {
-        clearStepperTimers();
         const section = $("stepperSection");
         if (!section) return;
         section.classList.remove("hidden");
         const status = $("stepperStatus");
+        state.maxStep = kind === "approve" ? 4 : kind === "resume" ? 3 : 1;
+        paintStepper(state.maxStep);
+        if (kind === "approve") {
+            status.textContent = "Approved · writing your day-by-day plan…";
+        } else if (kind === "resume") {
+            status.textContent = STEPPER_MESSAGES[3];
+        } else {
+            status.textContent = STEPPER_MESSAGES[1];
+        }
+        state.liveTrace = { thread_id: state.threadId, events: [] };
+    }
+
+    function applyNodeEvent(payload, kind) {
+        const event = payload.event || null;
+        if (payload.thread_id) {
+            state.threadId = payload.thread_id;
+            state.liveTrace.thread_id = payload.thread_id;
+        }
+        if (event) state.liveTrace.events.push(event);
+        renderTrace({ thread_id: state.threadId, events: state.liveTrace.events });
+        const step = NODE_STEPS[payload.node] || 1;
         if (kind === "approve") {
             paintStepper(4);
-            status.textContent = "Approved · writing your day-by-day plan…";
-            return;
+        } else {
+            state.maxStep = Math.max(state.maxStep || 1, step);
+            paintStepper(state.maxStep);
         }
-        if (kind === "resume") {
-            paintStepper(3);
-            status.textContent = STEPPER_MESSAGES[3];
-            state.stepperTimers.push(setTimeout(() => {
-                if (state.busy) {
-                    paintStepper(4);
-                    status.textContent = STEPPER_MESSAGES[4];
-                }
-            }, 900));
-            return;
+        const status = $("stepperStatus");
+        if (status) {
+            const label = AGENT_LABELS[payload.node] || payload.node;
+            if (event && event.detail) {
+                status.textContent = `${label}: ${event.detail}`;
+            } else {
+                status.textContent = STEPPER_MESSAGES[step] || "";
+            }
         }
-        paintStepper(1);
-        status.textContent = STEPPER_MESSAGES[1];
-        [[650, 2], [1700, 3], [2800, 4]].forEach(([delay, stepNo]) => {
-            state.stepperTimers.push(setTimeout(() => {
-                if (state.busy) {
-                    paintStepper(stepNo);
-                    status.textContent = STEPPER_MESSAGES[stepNo];
-                }
-            }, delay));
-        });
     }
 
     function finishStepper(kind) {
-        clearStepperTimers();
         const status = $("stepperStatus");
         if (kind === "error") {
             const active = document.querySelector("#agentStepper .step.active")
@@ -148,7 +166,6 @@
     }
 
     function hideStepper() {
-        clearStepperTimers();
         const section = $("stepperSection");
         if (section) section.classList.add("hidden");
     }
@@ -178,6 +195,67 @@
             throw new Error((data && data.error) || `Request failed (${response.status})`);
         }
         return data;
+    }
+
+    async function streamApi(path, body, onPayload) {
+        const response = await fetch(path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+            body: JSON.stringify(body),
+        });
+        if (!response.ok || !response.body) {
+            let data = null;
+            try { data = await response.json(); } catch (_) { data = null; }
+            throw new Error((data && data.error) || `Request failed (${response.status})`);
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const dispatch = (block) => {
+            const dataLines = block.split("\n")
+                .filter((line) => line.startsWith("data:"))
+                .map((line) => line.slice(5).trim());
+            if (!dataLines.length) return;
+            let payload = null;
+            try { payload = JSON.parse(dataLines.join("\n")); } catch (_) { return; }
+            if (payload && onPayload) onPayload(payload);
+        };
+        try {
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                let index;
+                while ((index = buffer.indexOf("\n\n")) >= 0) {
+                    const block = buffer.slice(0, index);
+                    buffer = buffer.slice(index + 2);
+                    dispatch(block);
+                }
+            }
+            if (buffer.trim()) dispatch(buffer);
+        } finally {
+            try { reader.releaseLock(); } catch (_) { /* ignore */ }
+        }
+    }
+
+    async function runStream(path, body, stepperKind) {
+        state.liveTrace = { thread_id: state.threadId, events: [] };
+        let result = null;
+        let streamError = null;
+        await streamApi(path, body, (payload) => {
+            if (payload.type === "start") {
+                state.threadId = payload.thread_id || state.threadId;
+            } else if (payload.type === "node") {
+                applyNodeEvent(payload, stepperKind);
+            } else if (payload.type === "done") {
+                result = payload.result;
+            } else if (payload.type === "error") {
+                streamError = new Error(payload.error || "Planning failed.");
+            }
+        });
+        if (streamError) throw streamError;
+        if (!result) throw new Error("The stream ended without a result. Please try again.");
+        return result;
     }
 
     function renderMarkdown(markdown) {
@@ -331,6 +409,7 @@
         if (option.stars) bits.push(`${option.stars}-star`);
         if (option.rating) bits.push(`rating ${option.rating}/5`);
         if (option.area) bits.push(option.area);
+        if (Number(option.rooms) > 1) bits.push(`${option.rooms} rooms`);
         const checked = option.id === state.selectedHotel;
         return `<label class="option-card ${checked ? "selected" : ""}">
             <input type="radio" name="hotelOpt" value="${esc(option.id)}" ${checked ? "checked" : ""} />
@@ -355,8 +434,11 @@
         if (option.cheapest) tags.push(`<span class="tag cheapest">Cheapest</span>`);
         if (option.fastest) tags.push(`<span class="tag fastest">Fastest</span>`);
         const bestValue = bestTransportValueId(transports);
-        if (bestValue && option.id === bestValue) {
+        if ((bestValue && option.id === bestValue) || option.best_value) {
             tags.push(`<span class="tag value">Best value</span>`);
+        }
+        if (Number(option.travelers) > 1 && Number(option.per_person_cost)) {
+            tags.push(`<span class="tag">${money(option.per_person_cost, cur)} / person</span>`);
         }
         const liveLeg = (option.legs || []).some((leg) => leg.live);
         if (liveLeg) tags.push(`<span class="tag live">live outbound fare</span>`);
@@ -596,7 +678,8 @@
         state.selectedHotel = recommended.hotel_id || (hotels[0] && hotels[0].id) || null;
         state.selectedTransport = recommended.transport_id || (transports[0] && transports[0].id) || null;
 
-        $("approvalMessage").textContent = approval.message || "";
+        const groupText = approval.group && approval.group.summary ? `${approval.group.summary} · ` : "";
+        $("approvalMessage").textContent = `${groupText}${approval.message || ""}`;
 
         const pill = $("iterationPill");
         const bits = [];
@@ -834,6 +917,106 @@
         section.appendChild(panels);
     }
 
+    /* ------------------------------------------------------------- weather */
+
+    const WEATHER_ICONS = {
+        clear: "☀️", cloudy: "⛅", fog: "🌫️", drizzle: "🌦️",
+        rain: "🌧️", snow: "❄️", thunderstorm: "⛈️",
+    };
+
+    function weatherIcon(condition) {
+        return WEATHER_ICONS[String(condition || "").toLowerCase()] || "🌡️";
+    }
+
+    function renderWeather(data) {
+        const section = $("weatherSection");
+        if (!section) return;
+        const forecast = data && (data.weather || data);
+        const days = (forecast && forecast.days) || [];
+        if (!forecast || !days.length) {
+            section.classList.add("hidden");
+            return;
+        }
+        state.weather = forecast;
+        section.classList.remove("hidden");
+        const sourceLabel = forecast.source === "openweathermap" ? "OpenWeatherMap"
+            : forecast.source === "open-meteo" ? "Open-Meteo"
+                : (forecast.source || "forecast");
+        $("weatherMeta").textContent = `${forecast.place || ""} · ${sourceLabel}`;
+        $("weatherDays").innerHTML = days.map((day) => {
+            const temps = (day.temp_max != null && day.temp_min != null)
+                ? `${Math.round(day.temp_min)}–${Math.round(day.temp_max)}°C` : "";
+            return `<div class="weather-day ${day.alert ? "alert" : ""}" title="${esc(day.description || "")}">
+                <span class="weather-day-name">Day ${Number(day.day_index) + 1} · ${esc(day.weekday || "")} ${esc(String(day.date || "").slice(5))}</span>
+                <span class="weather-icon" aria-hidden="true">${weatherIcon(day.condition)}</span>
+                <span class="weather-temp">${esc(temps)}</span>
+                <span class="weather-rain">💧 ${Number(day.rain_probability) || 0}%</span>
+            </div>`;
+        }).join("");
+        const alerts = forecast.alerts || [];
+        const replan = data && data.replan;
+        const bits = [];
+        if (replan && replan.summary) {
+            bits.push(`Updated: ${replan.summary}`);
+        } else if (alerts.length) {
+            bits.push(alerts.map((alert) =>
+                `Day ${Number(alert.day_index) + 1}: ${alert.description || alert.condition || "rain"} (${Number(alert.rain_probability) || 0}% rain)`
+            ).join(" · "));
+        } else {
+            bits.push(forecast.message || "No rain risk in the forecast for these dates.");
+        }
+        $("weatherNote").textContent = bits.join(" ");
+        const btn = $("replanBtn");
+        if (alerts.length) {
+            const todayIso = new Date().toISOString().slice(0, 10);
+            const tonight = alerts.find((alert) =>
+                days.some((day) => day.day_index === alert.day_index && day.date === todayIso));
+            const pick = tonight || alerts[0];
+            btn.dataset.day = String(pick.day_index);
+            btn.textContent = `🌧️ Update Day ${Number(pick.day_index) + 1} plan for rain`;
+            btn.classList.remove("hidden");
+        } else {
+            btn.classList.add("hidden");
+        }
+    }
+
+    async function loadWeather(data) {
+        const section = $("weatherSection");
+        if (section) section.classList.add("hidden");
+        if (data && data.weather) {
+            renderWeather(data);
+            return;
+        }
+        if (!state.threadId) return;
+        try {
+            const forecast = await api(`/api/travel/${encodeURIComponent(state.threadId)}/weather`);
+            renderWeather({ weather: forecast, replan: data && data.replan });
+        } catch (_) {
+            if (section) section.classList.add("hidden");
+        }
+    }
+
+    async function replanFlow(day) {
+        if (state.busy || !state.threadId) return;
+        clearError();
+        setBusy(true);
+        const btn = $("replanBtn");
+        try {
+            const data = await api(`/api/travel/${encodeURIComponent(state.threadId)}/replan`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ day: Number.isFinite(day) ? day : null, reason: "rain" }),
+            });
+            renderTrace(data);
+            renderResult(data);
+            loadHistory();
+        } catch (error) {
+            showError(error.message || "Could not update the plan for rain.");
+        } finally {
+            setBusy(false);
+        }
+    }
+
     function renderResult(data) {
         state.threadId = data.thread_id || state.threadId;
         state.lastAnswer = data.answer || "";
@@ -862,6 +1045,7 @@
         $("approvalSection").classList.add("hidden");
         $("resultSection").classList.remove("hidden");
         $("resultSection").scrollIntoView({ behavior: "smooth", block: "start" });
+        loadWeather(data);
     }
 
     function handleResponse(data) {
@@ -901,13 +1085,10 @@
         $("resultSection").classList.add("hidden");
         $("traceSection").classList.add("hidden");
         setBusy(true);
+        state.threadId = null;
         startStepper("plan");
         try {
-            const data = await api("/api/travel", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ message }),
-            });
+            const data = await runStream("/api/travel/stream", { message }, "plan");
             if (data.status === "awaiting_approval") finishStepper("approval");
             else if (data.status === "completed") finishStepper("result");
             else finishStepper("error");
@@ -924,13 +1105,14 @@
         if (state.busy || !state.threadId) return;
         clearError();
         setBusy(true);
-        startStepper(decision.action === "approve" ? "approve" : "resume");
+        const stepperKind = decision.action === "approve" ? "approve" : "resume";
+        startStepper(stepperKind);
         try {
-            const data = await api(`/api/travel/${encodeURIComponent(state.threadId)}/resume`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(decision),
-            });
+            const data = await runStream(
+                `/api/travel/${encodeURIComponent(state.threadId)}/resume/stream`,
+                decision,
+                stepperKind
+            );
             renderTrace(data);
             if (data.status === "awaiting_approval") {
                 finishStepper("approval");
@@ -1036,6 +1218,11 @@
 
         $("approveBtn").addEventListener("click", approveSelection);
         $("stickyApproveBtn").addEventListener("click", approveSelection);
+
+        $("replanBtn").addEventListener("click", () => {
+            const raw = Number($("replanBtn").dataset.day);
+            replanFlow(Number.isFinite(raw) ? raw : null);
+        });
 
         $("cheaperBtn").addEventListener("click", () => {
             resume({ action: "cheaper" });

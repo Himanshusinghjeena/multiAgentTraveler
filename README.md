@@ -8,6 +8,11 @@ idea, rebuilt as a real stateful multi-agent workflow:
 - **A human picks the transport mode, flight and hotel before the itinerary is written** (LangGraph `interrupt()`). The chosen mode is passed back into the Budget Critic.
 - **All transport modes**: flight, train, bus and private cab, with the towns you pass through (OpenStreetMap roads), travel time, cost, an **embedded Leaflet/OpenStreetMap route map**, and the cheapest and fastest mode — like a Google Maps route summary. The bus engine is a deterministic hill/plain estimate. With `RAILCORE_KEY`, the train option shows the live outbound fare and seats; the experimental UpScrape bus scraper is opt-in (`LIVE_BUS_SCRAPER=1`). Live return legs are clearly labelled as estimated from the outbound fare.
 - **Multi-stop routes**: e.g. `Delhi -> Rishikesh -> Mussoorie`; the road legs, map and itinerary include every stop.
+- **Group-aware math**: `4 friends`, `couple`, `family of 4`, `family with 2 kids` → per-person transport, whole-cab splitting (cabs × ceil(travellers/4)), multi-room hotels, per-person budget share, and a **Best Value** transport pick.
+- **In-trip live re-planner**: a forecast strip (OpenWeatherMap when a key is set, otherwise key-free Open-Meteo) with rain alerts and a one-click **Update Day N plan for rain** button that rewrites the itinerary with indoor cafés, museums and markets while keeping the approved prices.
+- **Geo-clustered itinerary + pacing guardrail**: attractions are grouped into compact zones before writing (one zone per day, ≤3 stops, small day radius). If LLM text puts a stop from another day's zone on a day, the guardrail swaps in the clustered plan.
+- **Real-time SSE streaming**: `POST /api/travel/stream` and `/resume/stream` stream each graph node as it finishes; the UI stepper and trace are driven by real graph events, not timers.
+- **MCP-style tool registry**: tools (`flights.search`, `hotels.search`, `transport.search`, `weather.forecast`, `itinerary.geo_plan`) are registered with JSON schemas and served over JSON-RPC (`GET /api/tools`, `POST /api/mcp`: `initialize`, `tools/list`, `tools/call`).
 
 It works **without any API keys** (demo mode: template writer + estimated prices), and
 switches to **live Groq LLM + live SerpApi (Google Flights / Google Hotels) prices** when keys are set.
@@ -36,7 +41,12 @@ switches to **live Groq LLM + live SerpApi (Google Flights / Google Hotels) pric
 | Flights had no prices (AviationStack status only), hotels were web-search snippets | **Priced options**: Google Flights + Google Hotels via SerpApi (live prices, optional). Offline fallback builds deterministic priced options so the graph always runs and is testable. |
 | No guardrails | Input validation (budget, destination, days, origin ≠ destination, length limits), provider failure fallbacks, bounded loops, 404/409/422 API errors, LLM failure fallback to a template writer. |
 | Postgres required to run | **SQLite** for checkpoints + trip history: zero setup, no server. |
-| Basic page | Modern glass UI: live agent progress stepper, one-click quick-try prompt chips, selectable transport/flight/hotel cards with Cheapest / Fastest / Best value pills, segmented budget bar with legend, sticky live-total summary bar, agent trace with per-step timings, Leaflet/OpenStreetMap route map, day-tab itinerary with activity badges, copy / download `.md` / print-to-PDF, and recent trips history. |
+| Basic page | Modern glass UI: live agent progress stepper driven by real SSE node events, one-click quick-try prompt chips, selectable transport/flight/hotel cards with Cheapest / Fastest / Best value pills and per-person shares, segmented budget bar with legend, sticky live-total summary bar, agent trace with per-step timings, Leaflet/OpenStreetMap route map, day-tab itinerary with activity badges, weather forecast strip + rain re-plan button, copy / download `.md` / print-to-PDF, and recent trips history. |
+| Single-user fixed rates | **Group engine**: traveller count + persona parsed from text; flights and per-person modes scale by travellers; cab is priced per whole vehicle (ceil(travellers/4)); hotels use `ceil(travellers/2)` rooms; Budget Critic shows the per-person share and Best Value transport. |
+| Static day-wise LLM text | **Geo clustering + pacing guardrail**: curated attraction coordinates are clustered into compact zones before writing; the LLM gets the zoned plan and violating text is replaced by the clustered template plan. |
+| Pre-trip only | **In-trip re-planner**: weather alert on the forecast strip → one click rewrites rainy days indoors; approved flight/hotel/transport/budget stay the same. |
+| Post-run trace only | **Real-time streaming**: graph node updates stream over SSE (`/api/travel/stream`, `/resume/stream`) into the UI stepper and trace. |
+| Hardcoded tool wrappers | **MCP-style registry** with JSON schemas + JSON-RPC (`tools/list`, `tools/call`) at `/api/mcp`; a new tool plugs in via `ToolSpec`. |
 
 ---
 
@@ -128,17 +138,20 @@ planning/
   writing.py             LLM prompts + template fallback writers (multi-stop aware)
 tools/
   airports.py            city/country/IATA resolution (airportsdata + pycountry)
-  flights.py             Google Flights offers (SerpApi) or deterministic priced estimates
-  hotels.py              Google Hotels offers (SerpApi) or deterministic priced estimates
-  routes.py              flight/train/bus/cab modes, OSRM/Nominatim roads, Leaflet map data (offline fallback)
+  flights.py             Google Flights offers (SerpApi) or deterministic priced estimates (group totals)
+  hotels.py              Google Hotels offers (SerpApi) or deterministic priced estimates (rooms × nights)
+  routes.py              flight/train/bus/cab modes, group pricing, OSRM/Nominatim roads, Leaflet map data
   live_transport.py      live train (RailCore) and optional experimental bus scraper (UpScrape) (opt-in keys)
+  weather.py             day-wise forecast + rain alerts (OpenWeatherMap key or key-free Open-Meteo)
+  clustering.py          curated attraction coordinates, geographic clusters, pacing plan + guardrail
+  mcp.py                 MCP-style tool registry (JSON schemas, tools/list, tools/call)
   serpapi.py             tiny SerpApi client (urllib)
   llm.py                 Groq (langchain-groq) factory
 storage.py               SQLite trip history
 templates/index.html     single-page UI
 static/style.css         responsive dark theme + print styles
 static/app.js            fetch calls, approval cards (transport/flight/hotel), live totals, map, trace, history
-tests/                   parser, budget, graph, API, routes, live transport tests (no keys, no network)
+tests/                   parser, budget, group, graph, API, stream, weather, clustering, MCP, routes, live transport tests (no keys, no network)
 scripts/demo_flow.py     run the full graph in the terminal and print the trace
 docs/screenshots/        UI screenshots used in this README (approval.jpg, result.jpg)
 Dockerfile               production image (uvicorn on $PORT, health check)
@@ -203,6 +216,9 @@ trip history is only for the life of the instance.
 | `DEFAULT_CURRENCY`, `DEFAULT_DAYS` | no | Defaults when missing. `INR`, `5`. |
 | `MAX_BUDGET_RETRIES`, `MAX_TOTAL_LOOPS` | no | Loop guardrails. `3`, `6`. |
 | `MOCK_LATENCY_MS` | no | Optional simulated latency of the offline providers. Default `0` (off); the tests inject `300` ms to prove the parallel overlap. |
+| `OPENWEATHER_API_KEY` | no | OpenWeatherMap key for the weather strip + rain re-planner (free tier, 5-day/3-hour forecast aggregated by day): <https://openweathermap.org/api>. Without it, the key-free Open-Meteo forecast API is used. |
+| `WEATHER_LOOKUP_ONLINE` | no | `1` (default when `ROUTE_LOOKUP_ONLINE=1`): allow online weather lookups. `0`: hide weather and turn off the re-planner. |
+| `WEATHER_RAIN_THRESHOLD` | no | Rain probability (%) that marks a day as a rain-risk alert. Default `50`. |
 | `TRIPMATE_DATA_DIR` | no | Where SQLite files are written. Default `data/`. |
 
 ## Try it
@@ -214,6 +230,7 @@ Example requests (India first):
 - `Plan a 3-day weekend getaway from Delhi to Rishikesh under ₹10,000`
 - `Plan a 5-day trip from Bengaluru to Munnar under ₹30,000`
 - Multi-stop: `Plan a 5-day trip from Delhi to Rishikesh and Mussoorie under ₹40,000`, `Delhi -> Rishikesh -> Mussoorie`, `from Delhi to Mussoorie via Rishikesh`
+- Group trips: `Plan a 4-day trip from Delhi to Manali for 4 friends under ₹60,000`, `Plan a 4-day trip from Delhi to Goa for a couple under ₹40,000`, `family of 4`, `family with 2 kids`
 - International trips also work: `Plan a 5-day trip from Delhi to Tokyo under ₹80,000`
 
 Supported input formats:
@@ -231,8 +248,14 @@ Supported input formats:
 | --- | --- | --- |
 | `GET` | `/` | Web UI |
 | `POST` | `/api/travel` | Body `{ "message": "...", "thread_id"?: "..." }`. Returns `status: "awaiting_approval"` with `approval`, or `status: "completed"`. Invalid requests → `422` with `{ "success": false, "error": "..." }`. |
+| `POST` | `/api/travel/stream` | Same body as `/api/travel`; Server-Sent Events: `{"type":"start"}`, `{"type":"node","node":"...","event":{...}}` for each graph node, then `{"type":"done","result":{...}}`. |
 | `GET` | `/api/travel/{thread_id}` | Current state of a thread (`awaiting_approval` / `completed` / `error`). |
 | `POST` | `/api/travel/{thread_id}/resume` | Body `{ "action": "approve", "transport_id": "...", "flight_id": "...", "hotel_id": "..." }` (transport/flight/hotel ids optional; unknown ids fall back to the top option). Unknown thread → `404`; not awaiting → `409`; invalid budget → `422`. |
+| `POST` | `/api/travel/{thread_id}/resume/stream` | Same body as `/resume`, streamed over SSE. |
+| `GET` | `/api/travel/{thread_id}/weather` | Day-wise forecast + rain alerts for the trip dates (`available: false` with a message when weather is off or the dates are beyond the forecast window). |
+| `POST` | `/api/travel/{thread_id}/replan` | Body `{ "day"?: 0, "reason"?: "rain" }` on an approved plan. Rewrites the rainy day(s) with indoor stops and saves the updated plan under the same trip id. Not completed → `409`; no alert/forecast → `422`; unknown → `404`. |
+| `GET` | `/api/tools` | MCP-style tool registry: names, descriptions and JSON input schemas. |
+| `POST` | `/api/mcp` | JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) for the registered travel tools. |
 | `GET` | `/api/trips` | Saved completed trips. |
 | `GET` | `/api/trips/{id}` | One saved trip with full answer + trace. |
 | `GET` | `/health` | Mode check (`llm_configured`, `live_prices`). |
@@ -252,7 +275,7 @@ payload, and the final Markdown answer.
 python -m pytest -q
 ```
 
-101 tests, no network and no API keys:
+127 tests, no network and no API keys:
 
 - `tests/test_parser.py` — budget/currency/day/route parsing, multi-stop routes, natural-language start dates (`next Friday`, `15 May`, `in 2 weeks`, etc.) and validation errors.
 - `tests/test_budget.py` — verdict thresholds, missing options, transport-aware totals (bus replaces flight; flight mode adds only the road transfer), money formatting.
@@ -264,6 +287,11 @@ python -m pytest -q
 - `tests/test_serpapi.py` — SerpApi client (key, params, errors), flight + hotel response parsing, cap on live prices, fallback to estimates, `/health` flag.
 - `tests/test_routes.py` — all four modes, towns on the way, map points/markers, OSRM geometry parsing, multi-stop route and answer, cheapest/fastest flags, hill vs plain estimate rates, live fare merge, island/international rules, "How to Reach" section in the final answer.
 - `tests/test_live_transport.py` — RailCore train fare + availability parsing, fare kept when availability fails, UpScrape bus parsing, outbound-only/return-estimated labels, bus scraper off by default, live data applied to options/markdown/summary, estimate fallback.
+- `tests/test_stream.py` — SSE `/api/travel/stream` and `/resume/stream` node events, `human_review` pause event, final result, 422/404 guards.
+- `tests/test_group.py` — group/persona/rooms parsing, flight × travellers, hotel rooms, bus per-person vs whole-cab split (1 cab for 4, 2 cabs for 5), Best Value flag, per-person budget share, approval group payload, solo unchanged.
+- `tests/test_weather.py` — Open-Meteo aggregation + alerts (mocked HTTP), OpenWeatherMap provider with key, weather off mode, rain re-plan rewrites day 2 indoors and keeps prices, guard errors (not approved / no alert / forecast unavailable / missing thread), `/weather` and `/replan` API.
+- `tests/test_clustering.py` — compact day zones (≤3 stops, small radius), multi-stop route order, unknown destination fallback, pacing validation, LLM guardrail swap to clustered plan, real attraction names in template itinerary.
+- `tests/test_mcp.py` — `/api/tools` list, `initialize`/`tools/list`/`tools/call`, transport + geo tools, in-band tool errors, unknown method `-32601`, bad JSON 400.
 
 ## How to reach: transport modes
 
@@ -337,4 +365,8 @@ plain rates. The rates are rounded averages for planning, not quotes.
 - Multi-stop routes use the final stop for flight/hotel search; earlier stops are
   included in the road legs, map markers, cost estimate and itinerary, but hotel
   search and the flight booking are for the main destination only.
+- Weather forecasts cover about 5 days (OpenWeatherMap free tier) or 16 days (Open-Meteo). Trips further ahead show no weather strip; check again closer to the trip. The re-planner only reacts to rain risk, not live transit delays (no reliable free delay feed).
+- Geo clustering uses a curated attraction list with coordinates for 16 popular destinations (Rishikesh, Mussoorie, Manali, Munnar, Tokyo, Goa, Jaipur, Nainital, Shimla, Dharamshala, Udaipur, Varanasi, Agra, Delhi, Singapore, Dubai). Other destinations keep the generic template themes; the LLM prompt gets the zoned plan only when data exists.
+- MCP tools are served in-process through the JSON-RPC endpoint; external MCP servers are not spawned by the app. Registering a new `ToolSpec` in `tools/mcp.py` is enough to add a tool.
+- The re-planner updates the itinerary and final answer outside the checkpointed graph state and overwrites the saved trip record under the same trip id; the approved flight, hotel, transport and budget do not change.
 - The UI is verified by API tests and a live server check; no browser automation is included.

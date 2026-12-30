@@ -77,6 +77,8 @@ def _parse_stars(value) -> int | None:
 
 def _serpapi_hotels(trip: TripRequest, limit: int) -> list[dict]:
     query = f"{trip.destination_city or trip.destination_iata} hotels"
+    rooms = max(1, int(getattr(trip, "rooms", 1) or 1))
+    travelers = max(1, int(getattr(trip, "travelers", 1) or 1))
     payload = serpapi.search({
         "engine": "google_hotels",
         "q": query,
@@ -101,12 +103,14 @@ def _serpapi_hotels(trip: TripRequest, limit: int) -> list[dict]:
         per_night = _parse_price(night_obj.get("extracted_lowest"))
         if per_night is None:
             per_night = _parse_price(night_obj.get("lowest"))
-        if total is None and per_night is not None:
-            total = per_night * trip.nights
-        if total is None:
+        if total is None and per_night is None:
             continue
         if per_night is None:
             per_night = total / trip.nights
+        if total is None:
+            total = per_night * trip.nights
+        # Google Hotels returns a one-room price; scale it to the rooms needed.
+        total = total * rooms
         option_id = _option_id(name, round(total))
         if option_id in seen:
             continue
@@ -121,11 +125,16 @@ def _serpapi_hotels(trip: TripRequest, limit: int) -> list[dict]:
             "stars": _parse_stars(item.get("hotel_class")),
             "rating": round(float(rating), 1) if isinstance(rating, (int, float)) and not isinstance(rating, bool) else None,
             "nights": trip.nights,
+            "rooms": rooms,
+            "travelers": travelers,
             "price_per_night": round(per_night),
             "total_price": round(total),
             "currency": trip.currency,
             "source": "serpapi",
-            "note": f"{trip.nights} night(s), 1 room. Live Google Hotels offer (via SerpApi); verify at booking.",
+            "note": (
+                f"{trip.nights} night(s), {rooms} room(s) for {travelers} traveller(s). "
+                "Live Google Hotels offer (via SerpApi); verify room occupancy at booking."
+            ),
         })
     options.sort(key=lambda o: o["total_price"])
     return options
@@ -142,6 +151,8 @@ def _synthetic_hotels(trip: TripRequest, max_price: float | None, limit: int) ->
     rate = CURRENCY_PER_USD.get((trip.currency or "USD").upper(), 1.0)
 
     city = trip.destination_city or trip.destination_iata
+    rooms = max(1, int(getattr(trip, "rooms", 1) or 1))
+    travelers = max(1, int(getattr(trip, "travelers", 1) or 1))
     local_budget_names = trip.destination_country.upper() == "IN"
     by_key: dict[str, dict] = {}
     for index, (key, label, mult, stars, suffixes) in enumerate(_HOTEL_TIERS):
@@ -153,7 +164,7 @@ def _synthetic_hotels(trip: TripRequest, max_price: float | None, limit: int) ->
         per_night = round(base_nightly_usd * mult * rate)
         floor = max(int(round(10 * rate)), 1)  # ~10 USD minimum nightly rate
         per_night = max(int(round(per_night / 10.0) * 10), floor)
-        total = per_night * trip.nights
+        total = per_night * trip.nights * rooms
         rating_floor = {"budget": 3.1, "economy": 3.6, "comfort": 4.2, "premium": 4.6}[key]
         rating = round(min(rating_floor + (tier_seed % 4) / 10.0, 4.9), 1)
         by_key[key] = {
@@ -164,11 +175,16 @@ def _synthetic_hotels(trip: TripRequest, max_price: float | None, limit: int) ->
             "rating": rating,
             "tier": label,
             "nights": trip.nights,
+            "rooms": rooms,
+            "travelers": travelers,
             "price_per_night": per_night,
             "total_price": total,
             "currency": trip.currency,
             "source": "estimate",
-            "note": f"{trip.nights} night(s), 1 room. Estimated price (no live hotel key configured).",
+            "note": (
+                f"{trip.nights} night(s), {rooms} room(s) for {travelers} traveller(s). "
+                "Estimated price (no live hotel key configured)."
+            ),
         }
 
     if max_price is not None:

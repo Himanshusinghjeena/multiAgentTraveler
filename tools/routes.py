@@ -1138,14 +1138,80 @@ def _apply_live_to_options(options: list[dict], live: dict, rate: float) -> None
 # Public API
 # --------------------------------------------------------------------------- #
 
+def best_value_id(options: list[dict] | None) -> str | None:
+    """Normalized cost + duration score; lowest wins, None with < 2 options."""
+    options = [o for o in (options or []) if float(o.get("total_cost") or 0) > 0]
+    if len(options) < 2:
+        return None
+    min_cost = min(float(o["total_cost"]) for o in options)
+    durations = [float(o.get("total_duration_minutes") or 0) for o in options]
+    durations = [d for d in durations if d > 0]
+    min_duration = min(durations) if durations else 0.0
+    best_id, best_score = None, float("inf")
+    for option in options:
+        minutes = float(option.get("total_duration_minutes") or 0)
+        score = float(option["total_cost"]) / min_cost
+        if min_duration > 0 and minutes > 0:
+            score += 0.8 * (minutes / min_duration)
+        if score < best_score:
+            best_score, best_id = score, option.get("id")
+    return best_id
+
+
 def _flags(options: list[dict]) -> list[dict]:
     if not options:
         return options
     cheapest = min(options, key=lambda o: o["total_cost"])
     fastest = min(options, key=lambda o: o["total_duration_minutes"])
+    value_id = best_value_id(options)
     for option in options:
         option["cheapest"] = option["id"] == cheapest["id"]
         option["fastest"] = option["id"] == fastest["id"]
+        option["best_value"] = value_id is not None and option["id"] == value_id
+    return options
+
+
+def _apply_group_pricing(options: list[dict], trip: TripRequest) -> list[dict]:
+    """Scale per-person modes by travellers and cabs by whole vehicles needed.
+
+    Cab fares are for the whole vehicle (up to 4 people), so a bigger group
+    needs several cabs. Flight/train/bus fares are per person. Every option
+    gets ``travelers`` and ``per_person_cost`` so the group split is visible.
+    """
+    travelers = max(1, int(getattr(trip, "travelers", 1) or 1))
+    cabs = max(1, math.ceil(travelers / 4))
+    for option in options:
+        legs = [dict(leg) for leg in option.get("legs") or []]
+        for leg in legs:
+            mode = leg.get("mode")
+            cost = float(leg.get("cost") or 0)
+            if travelers == 1:
+                continue
+            if mode == "cab":
+                leg["cost"] = round(cost * cabs)
+                leg["cost_basis"] = (
+                    f"whole cab, round trip × {cabs} cabs (up to 4 people each)"
+                    if cabs > 1 else "whole cab, round trip (up to 4 people)"
+                )
+            else:
+                leg["cost"] = round(cost * travelers)
+                leg["cost_basis"] = f"round trip per person × {travelers} travellers"
+        option["legs"] = legs
+        _refresh_totals(option)
+        option["travelers"] = travelers
+        option["per_person_cost"] = round(option["total_cost"] / travelers)
+        if travelers > 1:
+            if option.get("mode") == "cab":
+                option["cost_basis"] = (
+                    f"whole cab × {cabs} (up to 4 people per cab), round trip"
+                )
+                option["note"] = (
+                    f"Price is for {cabs} whole cab(s) for {travelers} travellers "
+                    f"(about {option['per_person_cost']} per person). "
+                    + str(option.get("note") or "")
+                )
+            else:
+                option["cost_basis"] = f"round trip per person × {travelers} travellers"
     return options
 
 
@@ -1218,6 +1284,7 @@ def search_transport(trip: TripRequest, *, online: bool | None = None) -> list[d
             maps_url=_maps_url(trip, "driving"), note="Estimated fare.",
             source="estimate", icon=_MODE_ICONS["flight"],
         )]
+    options = _apply_group_pricing(options, trip)
     return finalize_transport_options(options, None)
 
 

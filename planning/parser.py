@@ -279,6 +279,9 @@ class TripRequest(BaseModel):
     start_date: str
     end_date: str
     stopovers: list[str] = Field(default_factory=list)
+    travelers: int = Field(default=1, ge=1, le=30)
+    persona: str = "solo"
+    rooms: int = Field(default=1, ge=1, le=15)
     raw_query: str = ""
 
 
@@ -357,6 +360,81 @@ def parse_days(text: str, default_days: int) -> int:
     if re.search(r"\bweekend\b", lowered):
         return 2
     return default_days
+
+
+_GROUP_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "a": 1, "an": 1,
+}
+_GROUP_NUM = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an)"
+_GROUP_KIDS = r"(?:kids?|children|child)"
+
+
+def _group_count(token: str) -> int:
+    token = (token or "").lower()
+    if token in _GROUP_WORDS:
+        return _GROUP_WORDS[token]
+    try:
+        return int(token)
+    except ValueError:
+        return 1
+
+
+def parse_group(text: str) -> tuple[int, str]:
+    """Return ``(travelers, persona)`` from free text.
+
+    Persona is one of ``solo``, ``couple``, ``family``, ``friends`` or
+    ``group``. Defaults to one solo traveller.
+    """
+    lowered = " ".join((text or "").lower().split())
+
+    match = re.search(
+        rf"\b{_GROUP_NUM}\s+adults?\s*(?:and|&|\+)\s*{_GROUP_NUM}\s+{_GROUP_KIDS}\b", lowered
+    )
+    if match:
+        travelers = _group_count(match.group(1)) + _group_count(match.group(2))
+        return max(1, travelers), "family"
+
+    match = re.search(rf"\bfamily\s+with\s+{_GROUP_NUM}\s+{_GROUP_KIDS}\b", lowered)
+    if match:
+        travelers = 2 + _group_count(match.group(1))
+        return max(1, travelers), "family"
+
+    persona_word = None
+    count = None
+    match = re.search(rf"\b(group|family|party|gang|bunch)\s+of\s+{_GROUP_NUM}\b", lowered)
+    if match:
+        persona_word = match.group(1)
+        count = _group_count(match.group(2))
+    if count is None:
+        match = re.search(
+            rf"\b{_GROUP_NUM}\s+(friends?|people|persons?|adults?|travell?ers?|travelers?|pax|guys|members)\b",
+            lowered,
+        )
+        if match:
+            count = _group_count(match.group(1))
+            noun = match.group(2)
+            persona_word = "friends" if noun.startswith("friend") else "family" if noun == "family" else "group"
+
+    if count is not None:
+        count = max(1, min(count, 30))
+        if persona_word == "family":
+            return count, "family"
+        if persona_word in ("friends", "gang"):
+            return count, "friends"
+        if count == 2 and re.search(r"\b(couple|honeymoon|wife|husband|partner)\b", lowered):
+            return count, "couple"
+        return count, "group"
+
+    if re.search(r"\b(couple|honeymoon)\b|\bwith\s+(?:my\s+)?(?:wife|husband|partner|girlfriend|boyfriend)\b", lowered):
+        return 2, "couple"
+    if re.search(r"\bsolo\b|\bby\s+myself\b|\bgoing\s+alone\b", lowered):
+        return 1, "solo"
+    if re.search(r"\bfamily\b", lowered):
+        return 4, "family"
+    if re.search(r"\bwith\s+(?:my\s+)?friends?\b|\bfriends\s+trip\b", lowered):
+        return 4, "friends"
+    return 1, "solo"
 
 
 def _place_name(text: str | None) -> str | None:
@@ -580,6 +658,9 @@ def parse_request(message: str, *, today: date | None = None) -> TripRequest:
     start = explicit_start or (base_day + timedelta(days=30))
     end = start + timedelta(days=nights)
 
+    travelers, persona = parse_group(content_query)
+    rooms = max(1, (travelers + 1) // 2)
+
     return TripRequest(
         origin_iata=origin_iata,
         origin_city=airports.airport_label(origin_iata),
@@ -593,5 +674,8 @@ def parse_request(message: str, *, today: date | None = None) -> TripRequest:
         start_date=start.isoformat(),
         end_date=end.isoformat(),
         stopovers=stopovers,
+        travelers=travelers,
+        persona=persona,
+        rooms=rooms,
         raw_query=query,
     )

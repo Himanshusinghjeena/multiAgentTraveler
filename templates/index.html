@@ -67,6 +67,7 @@
                 <button class="chip" type="button" data-prompt="Plan a 4-day trip from Bengaluru to Munnar under ₹30,000">🏖️ 4d Bengaluru → Munnar (₹30k)</button>
                 <button class="chip" type="button" data-prompt="Plan a 5-day trip from Delhi to Tokyo under ₹80,000">🗼 5d Delhi → Tokyo (₹80k)</button>
                 <button class="chip" type="button" data-prompt="Plan a 5-day trip from Delhi to Manali under ₹20,000">⛰️ 5d Delhi → Manali (₹20k)</button>
+                <button class="chip" type="button" data-prompt="Plan a 4-day trip from Delhi to Manali for 4 friends under ₹60,000">👥 4 friends · 4d Manali (₹60k)</button>
             </div>
         </section>
 
@@ -157,6 +158,15 @@
                     <button id="downloadBtn" class="ghost-btn" type="button">Download .md</button>
                     <button id="printBtn" class="ghost-btn" type="button">Print / PDF</button>
                 </div>
+            </div>
+            <div id="weatherSection" class="weather-section hidden" aria-live="polite">
+                <div class="weather-head">
+                    <span class="weather-title">🌦️ Live weather &amp; re-planner</span>
+                    <span id="weatherMeta" class="meta"></span>
+                </div>
+                <div id="weatherDays" class="weather-days"></div>
+                <p id="weatherNote" class="weather-note"></p>
+                <button id="replanBtn" class="ghost-btn replan-btn hidden" type="button">Update today's plan for rain</button>
             </div>
             <div id="resultBox" class="result-box"></div>
         </section>
