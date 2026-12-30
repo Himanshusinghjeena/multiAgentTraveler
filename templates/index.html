@@ -96,14 +96,17 @@
             </ol>
         </section>
 
-        <section id="traceSection" class="panel-section hidden">
-            <div class="section-head">
-                <h2>Agent trace</h2>
+        <details id="traceSection" class="panel-section trace-panel hidden">
+            <summary class="section-head trace-summary">
+                <span class="trace-title">
+                    <h2>Agent trace</h2>
+                    <span class="trace-chevron" aria-hidden="true">▾</span>
+                </span>
                 <span id="traceMeta" class="meta"></span>
-            </div>
+            </summary>
             <div id="parallelBanner" class="parallel-banner hidden"></div>
             <ol id="traceList" class="trace-list"></ol>
-        </section>
+        </details>
 
         <section id="approvalSection" class="panel-section approval-section hidden">
             <div class="section-head">

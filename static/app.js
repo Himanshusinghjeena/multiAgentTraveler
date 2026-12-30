@@ -277,6 +277,7 @@
             section.classList.add("hidden");
             return;
         }
+        const wasHidden = section.classList.contains("hidden");
 
         list.innerHTML = events.map((event) => {
             const round = Number(event.iteration) > 0
@@ -307,6 +308,7 @@
             banner.classList.add("hidden");
         }
         section.classList.remove("hidden");
+        if (wasHidden && window.innerWidth > 860) section.open = true;
     }
 
     /* ----------------------------------------------------------- approval */
@@ -1084,6 +1086,7 @@
         $("approvalSection").classList.add("hidden");
         $("resultSection").classList.add("hidden");
         $("traceSection").classList.add("hidden");
+        $("traceSection").open = false;
         setBusy(true);
         state.threadId = null;
         startStepper("plan");

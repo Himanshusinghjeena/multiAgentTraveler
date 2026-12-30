@@ -74,6 +74,16 @@ flowchart TD
     F2 --> END
 ```
 
+### Supervisor: deterministic routing instead of an LLM supervisor
+
+Some reference diagrams use an LLM supervisor that decides the next step at every node.
+This project does **not** use one. `route_after_parse` fans out to the flight, hotel and
+transport agents in parallel, and `route_after_critic` is a deterministic conditional
+edge that loops on the Budget Critic verdict. Reason: fewer LLM calls (lower latency and
+cost), predictable graph paths, and budget math that cannot be changed by a model
+mistake. Human review with `interrupt()` is the only place where the user changes the
+path.
+
 ### 1. Parallel execution
 
 `route_after_parse` returns `["flight_agent", "hotel_agent", "transport_agent"]`, so
@@ -219,6 +229,9 @@ trip history is only for the life of the instance.
 | `OPENWEATHER_API_KEY` | no | OpenWeatherMap key for the weather strip + rain re-planner (free tier, 5-day/3-hour forecast aggregated by day): <https://openweathermap.org/api>. Without it, the key-free Open-Meteo forecast API is used. |
 | `WEATHER_LOOKUP_ONLINE` | no | `1` (default when `ROUTE_LOOKUP_ONLINE=1`): allow online weather lookups. `0`: hide weather and turn off the re-planner. |
 | `WEATHER_RAIN_THRESHOLD` | no | Rain probability (%) that marks a day as a rain-risk alert. Default `50`. |
+| `LANGCHAIN_TRACING_V2` | no | `true` turns on LangSmith tracing for every LangGraph node. No code change is needed. |
+| `LANGCHAIN_API_KEY` | no | LangSmith API key: <https://smith.langchain.com/> → Settings → API Keys. Without it, tracing is off and the custom trace in the API/UI is still used. |
+| `LANGCHAIN_PROJECT` | no | LangSmith project name. Example: `TripMate-Pro`. |
 | `TRIPMATE_DATA_DIR` | no | Where SQLite files are written. Default `data/`. |
 
 ## Try it
