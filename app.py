@@ -34,6 +34,10 @@ from tools import mcp, serpapi
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("tripmate.api")
 
+_OBSERVABILITY = config.configure_observability()
+if _OBSERVABILITY.get("enabled"):
+    logger.info("LangSmith tracing is on (project: %s).", _OBSERVABILITY.get("project"))
+
 BASE_DIR = Path(__file__).resolve().parent
 (BASE_DIR / "static").mkdir(exist_ok=True)
 (BASE_DIR / "templates").mkdir(exist_ok=True)

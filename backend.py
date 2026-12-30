@@ -34,7 +34,7 @@ import storage
 from planning import budget as budget_rules
 from planning import writing
 from planning.parser import ParseError, TripRequest, parse_request
-from tools import clustering, weather
+from tools import clustering, destination as destination_tools, weather
 from tools.flights import search_flights
 from tools.hotels import search_hotels
 from tools.llm import generate, get_llm
@@ -66,6 +66,8 @@ class TravelState(TypedDict, total=False):
     weather: dict[str, Any] | None
     replan: dict[str, Any] | None
     geo_plan: dict[str, Any] | None
+    supervisor_plan: dict[str, Any] | None
+    destination_info: dict[str, Any] | None
     events: Annotated[list[dict[str, Any]], operator.add]
     llm_calls: int
     status: str
@@ -200,6 +202,63 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
             "status": "planning",
             "error": None,
             "events": [_event("parse_request", "done", detail, started_at=t0, finished_at=time.time())],
+        }
+
+    def supervisor(state: TravelState) -> dict[str, Any]:
+        """Orchestrator: reads the parsed request and picks the worker agents.
+
+        Deterministic on purpose (no LLM call): the same request always routes
+        the same way, and the workers run in parallel.
+        """
+        t0 = time.time()
+        trip = TripRequest(**state["trip"])
+        workers = ["flight_agent", "hotel_agent", "transport_agent", "destination_agent"]
+        notes: list[str] = []
+        if not trip.origin_iata or trip.origin_iata == trip.destination_iata:
+            workers = [w for w in workers if w != "flight_agent"]
+            notes.append("no flight leg needed")
+        if trip.stopovers:
+            notes.append(f"multi-stop: {trip.origin_city} -> " + " -> ".join(trip.stopovers) + f" -> {trip.destination_city}")
+        plan = {
+            "workers": workers,
+            "mode": "parallel",
+            "notes": notes,
+            "needs_flight": "flight_agent" in workers,
+            "needs_hotel": True,
+            "needs_transport": True,
+            "needs_destination": True,
+        }
+        detail = f"Routing to {len(workers)} worker(s) in parallel: " + ", ".join(w.removeprefix("_agent") for w in workers)
+        if notes:
+            detail += " · " + "; ".join(notes)
+        return {
+            "supervisor_plan": plan,
+            "events": [_event("supervisor", "done", detail, started_at=t0, finished_at=time.time(), workers=workers)],
+        }
+
+    def destination_agent(state: TravelState) -> dict[str, Any]:
+        t0 = time.time()
+        trip = TripRequest(**state["trip"])
+        try:
+            info = destination_tools.research_destination(trip)
+        except Exception:  # noqa: BLE001 - research must not crash the graph
+            logger.exception("destination_agent failed")
+            info = None
+        if info:
+            places_source = info["sources"].get("places", "none")
+            events_count = len((info.get("events") or {}).get("events") or [])
+            weather_msg = (info.get("weather") or {}).get("message") or "weather off"
+            detail = (
+                f"{len(info.get('attractions') or [])} place(s) [{places_source}], "
+                f"{events_count} event(s) [{(info.get('events') or {}).get('source', 'none')}], {weather_msg}"
+            )
+            status = "done"
+        else:
+            detail = "Destination research unavailable"
+            status = "error"
+        return {
+            "destination_info": info,
+            "events": [_event("destination_agent", status, detail, started_at=t0, finished_at=time.time())],
         }
 
     def flight_agent(state: TravelState) -> dict[str, Any]:
@@ -438,6 +497,7 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
                 "transport_id": recommended_transport["id"] if recommended_transport else None,
             },
             "best_value_transport_id": best_value.get("id") if best_value else None,
+            "destination": state.get("destination_info"),
             "iteration": iterations,
             "cap_reached": cap_reached,
         }
@@ -596,6 +656,8 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
 
     return {
         "parse_request": parse_request_node,
+        "supervisor": supervisor,
+        "destination_agent": destination_agent,
         "flight_agent": flight_agent,
         "hotel_agent": hotel_agent,
         "transport_agent": transport_agent,
@@ -614,8 +676,16 @@ def _make_nodes(flight_search: Callable, hotel_search: Callable, llm_factory: Ca
 def route_after_parse(state: TravelState):
     if state.get("status") == "error":
         return END
-    # Fan out: flight, hotel and transport agents run in parallel.
-    return ["flight_agent", "hotel_agent", "transport_agent"]
+    return "supervisor"
+
+
+def route_after_supervisor(state: TravelState):
+    """Fan out to the worker agents chosen by the supervisor."""
+    plan = state.get("supervisor_plan") or {}
+    workers = plan.get("workers") or [
+        "flight_agent", "hotel_agent", "transport_agent", "destination_agent",
+    ]
+    return list(workers)
 
 
 def route_after_budget(state: TravelState):
@@ -658,12 +728,17 @@ def build_graph(*, flight_search: Callable = search_flights,
     builder.add_edge(START, "parse_request")
     builder.add_conditional_edges(
         "parse_request", route_after_parse,
+        {"supervisor": "supervisor", END: END},
+    )
+    builder.add_conditional_edges(
+        "supervisor", route_after_supervisor,
         {"flight_agent": "flight_agent", "hotel_agent": "hotel_agent",
-         "transport_agent": "transport_agent", END: END},
+         "transport_agent": "transport_agent", "destination_agent": "destination_agent"},
     )
     builder.add_edge("flight_agent", "budget_critic")
     builder.add_edge("hotel_agent", "budget_critic")
     builder.add_edge("transport_agent", "budget_critic")
+    builder.add_edge("destination_agent", "budget_critic")
     builder.add_conditional_edges(
         "budget_critic", route_after_budget,
         {"tighten": "tighten", "human_review": "human_review", "itinerary_agent": "itinerary_agent"},
@@ -772,6 +847,8 @@ def _result_payload(values: dict[str, Any], thread_id: str) -> dict[str, Any]:
         "weather": values.get("weather"),
         "replan": values.get("replan"),
         "geo_plan": values.get("geo_plan"),
+        "supervisor_plan": values.get("supervisor_plan"),
+        "destination": values.get("destination_info"),
         "created_at": values.get("created_at"),
     }
 

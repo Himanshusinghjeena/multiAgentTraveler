@@ -28,6 +28,8 @@
 
     const NODE_STEPS = {
         parse_request: 1,
+        supervisor: 1,
+        destination_agent: 2,
         flight_agent: 2,
         hotel_agent: 2,
         transport_agent: 2,
@@ -40,6 +42,8 @@
 
     const AGENT_LABELS = {
         parse_request: "Parse request",
+        supervisor: "Supervisor",
+        destination_agent: "Destination agent",
         flight_agent: "Flight agent",
         hotel_agent: "Hotel agent",
         transport_agent: "Transport agent",
@@ -669,6 +673,49 @@
         setTimeout(() => { if (state.map) state.map.invalidateSize(); }, 0);
     }
 
+    function renderDestination(info) {
+        const box = $("destinationBox");
+        if (!box) return;
+        if (!info) {
+            box.classList.add("hidden");
+            box.innerHTML = "";
+            return;
+        }
+        const parts = [];
+        const attractions = (info.attractions || []).map((item) => item.name).filter(Boolean);
+        if (attractions.length) {
+            const tags = attractions.slice(0, 8)
+                .map((name) => `<span class="destination-tag">${esc(name)}</span>`).join("");
+            parts.push(`<div class="destination-row"><span class="destination-label">Places to see</span><span class="destination-tags">${tags}</span></div>`);
+        }
+        const eventInfo = info.events || {};
+        const eventItems = eventInfo.events || [];
+        if (eventItems.length) {
+            const text = eventItems.slice(0, 4).map((item) => {
+                const when = item.date ? ` — ${item.date}` : "";
+                return `${item.name}${when}`;
+            }).join("; ");
+            parts.push(`<div class="destination-row"><span class="destination-label">Events &amp; news</span><span>${esc(text)}</span></div>`);
+        } else if (eventInfo.note) {
+            parts.push(`<div class="destination-row"><span class="destination-label">Events &amp; news</span><span class="muted">${esc(eventInfo.note)}</span></div>`);
+        }
+        const weatherInfo = info.weather || {};
+        if (weatherInfo.message) {
+            parts.push(`<div class="destination-row"><span class="destination-label">Weather</span><span>${esc(weatherInfo.message)}</span></div>`);
+        }
+        const tips = info.tips || [];
+        if (tips.length) {
+            parts.push(`<div class="destination-row"><span class="destination-label">Destination tips</span><span>${esc(tips.join(" "))}</span></div>`);
+        }
+        if (!parts.length) {
+            box.classList.add("hidden");
+            box.innerHTML = "";
+            return;
+        }
+        box.innerHTML = `<h3>Destination research</h3>${parts.join("")}`;
+        box.classList.remove("hidden");
+    }
+
     function renderApproval(data) {
         const approval = data.approval || {};
         state.approval = approval;
@@ -696,6 +743,7 @@
 
         const trip = approval.trip || {};
         $("budgetInput").value = trip.budget != null ? Math.round(Number(trip.budget)) : "";
+        renderDestination(approval.destination);
 
         $("flightOptions").innerHTML = flights.length
             ? flights.map((option) => flightCard(option, flights)).join("")

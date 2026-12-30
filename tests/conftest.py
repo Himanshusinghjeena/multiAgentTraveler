@@ -17,6 +17,8 @@ os.environ.pop("GROQ_API_KEY", None)
 os.environ.pop("SERPAPI_KEY", None)
 os.environ.pop("RAILCORE_KEY", None)
 os.environ.pop("UPSCRAPE_API_KEY", None)
+os.environ.pop("GOOGLE_PLACES_API_KEY", None)
+os.environ.pop("TICKETMASTER_API_KEY", None)
 os.environ["LIVE_BUS_SCRAPER"] = "0"
 os.environ["MOCK_LATENCY_MS"] = "0"
 os.environ["ROUTE_LOOKUP_ONLINE"] = "0"  # road routes: offline straight-line estimates
@@ -38,6 +40,8 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("SERPAPI_KEY", raising=False)
     monkeypatch.delenv("RAILCORE_KEY", raising=False)
     monkeypatch.delenv("UPSCRAPE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
+    monkeypatch.delenv("TICKETMASTER_API_KEY", raising=False)
     monkeypatch.delenv("OPENWEATHER_API_KEY", raising=False)
     monkeypatch.delenv("WEATHER_LOOKUP_ONLINE", raising=False)
     monkeypatch.setenv("LIVE_BUS_SCRAPER", "0")

@@ -367,6 +367,34 @@ def fallback_itinerary(state: dict[str, Any]) -> str:
 # Final response agent
 # --------------------------------------------------------------------------- #
 
+def _destination_lines(state: dict[str, Any]) -> list[str]:
+    """Compact markdown lines from the Destination Research agent."""
+    info = state.get("destination_info") or {}
+    if not info:
+        return []
+    lines: list[str] = []
+    attractions = [a.get("name", "") for a in (info.get("attractions") or []) if a.get("name")]
+    if attractions:
+        lines.append(f"- **Places to see:** {', '.join(attractions[:8])}")
+    event_info = info.get("events") or {}
+    event_items = event_info.get("events") or []
+    if event_items:
+        labels = []
+        for item in event_items[:4]:
+            when = item.get("date") or ""
+            venue = f" ({item['venue']})" if item.get("venue") else ""
+            labels.append(f"{item.get('name', '')}{' — ' + when if when else ''}{venue}")
+        lines.append(f"- **Events & news:** {'; '.join(labels)}")
+    elif event_info.get("note"):
+        lines.append(f"- **Events & news:** {event_info['note']}")
+    weather_info = info.get("weather") or {}
+    if weather_info.get("message"):
+        lines.append(f"- **Weather:** {weather_info['message']}")
+    for tip in info.get("tips") or []:
+        lines.append(f"- **Tip:** {tip}")
+    return lines
+
+
 def build_final_prompt(state: dict[str, Any]) -> tuple[str, str]:
     trip = _trip(state)
     currency = trip.currency
@@ -410,6 +438,9 @@ Remaining: {format_money(float(report.get('remaining') or 0), currency)}
 
 How to reach — all transport modes (time, round-trip cost, towns on the way):
 {transport_block}
+
+Destination research (places, events, weather, practical notes):
+{chr(10).join(_destination_lines(state)) or '- not available'}
 
 Day-by-day itinerary (already written):
 {state.get('itinerary', '')}
@@ -487,6 +518,11 @@ def fallback_final(state: dict[str, Any]) -> str:
         f"with a total budget of {format_money(trip.budget, currency)}. "
         f"Budget verdict: **{verdict}** after {iteration} automatic retry round(s)."
     )
+    destination_lines = _destination_lines(state)
+    if destination_lines:
+        lines.append("")
+        lines.append("**Destination research:**")
+        lines.extend(destination_lines)
     lines.append("")
 
     lines.append("## 2. Selected Flight")

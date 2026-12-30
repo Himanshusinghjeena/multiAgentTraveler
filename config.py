@@ -153,3 +153,44 @@ def route_lookup_online() -> bool:
     Set ``ROUTE_LOOKUP_ONLINE=0`` to force the offline straight-line estimates.
     """
     return os.getenv("ROUTE_LOOKUP_ONLINE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def google_places_api_key() -> str:
+    """Google Places API key for live attraction search (optional)."""
+    return os.getenv("GOOGLE_PLACES_API_KEY", "").strip()
+
+
+def ticketmaster_api_key() -> str:
+    """Ticketmaster Discovery API key for live events (optional)."""
+    return os.getenv("TICKETMASTER_API_KEY", "").strip()
+
+
+def configure_observability() -> dict[str, object]:
+    """Enable LangSmith tracing when a key is set (no-op without a key).
+
+    Reads the standard ``LANGCHAIN_*`` variables (and the newer ``LANGSMITH_*``
+    aliases) and mirrors them so LangChain/LangGraph auto-trace every node.
+    """
+    key = (
+        os.getenv("LANGCHAIN_API_KEY", "").strip()
+        or os.getenv("LANGSMITH_API_KEY", "").strip()
+    )
+    tracing_flag = (
+        os.getenv("LANGCHAIN_TRACING_V2")
+        or os.getenv("LANGSMITH_TRACING")
+        or ""
+    ).strip().lower()
+    project = (
+        os.getenv("LANGCHAIN_PROJECT", "").strip()
+        or os.getenv("LANGSMITH_PROJECT", "").strip()
+        or "TripMate-Pro"
+    )
+    enabled = bool(key) and tracing_flag not in ("0", "false", "no", "off")
+    if enabled:
+        os.environ["LANGCHAIN_TRACING_V2"] = "true"
+        os.environ["LANGSMITH_TRACING"] = "true"
+        os.environ["LANGCHAIN_API_KEY"] = key
+        os.environ["LANGSMITH_API_KEY"] = key
+        os.environ["LANGCHAIN_PROJECT"] = project
+        os.environ["LANGSMITH_PROJECT"] = project
+    return {"enabled": enabled, "project": project if enabled else None}

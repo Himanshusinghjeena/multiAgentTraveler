@@ -3,7 +3,7 @@
 A travel planner built on the [TripMate-AI](https://github.com/entbappy/TripMate-AI-A-Multi-Agent-Travel-Planner-with-LangGraph)
 idea, rebuilt as a real stateful multi-agent workflow:
 
-- **Flight + hotel + transport agents run in parallel** (fan-out / fan-in).
+- **Supervisor + four worker agents**: the `supervisor` node routes the request to the `flight_agent`, `hotel_agent`, `transport_agent` and `destination_agent` (places, events, weather, visa/safety tips) in parallel (fan-out / fan-in).
 - **A deterministic Budget Critic loops the graph** when the picks exceed the budget. The total includes the **selected transport mode** (flight + road transfer, train, bus or cab) plus the hotel, not just flight + hotel.
 - **A human picks the transport mode, flight and hotel before the itinerary is written** (LangGraph `interrupt()`). The chosen mode is passed back into the Budget Critic.
 - **All transport modes**: flight, train, bus and private cab, with the towns you pass through (OpenStreetMap roads), travel time, cost, an **embedded Leaflet/OpenStreetMap route map**, and the cheapest and fastest mode — like a Google Maps route summary. The bus engine is a deterministic hill/plain estimate. With `RAILCORE_KEY`, the train option shows the live outbound fare and seats; the experimental UpScrape bus scraper is opt-in (`LIVE_BUS_SCRAPER=1`). Live return legs are clearly labelled as estimated from the outbound fare.
@@ -12,7 +12,7 @@ idea, rebuilt as a real stateful multi-agent workflow:
 - **In-trip live re-planner**: a forecast strip (OpenWeatherMap when a key is set, otherwise key-free Open-Meteo) with rain alerts and a one-click **Update Day N plan for rain** button that rewrites the itinerary with indoor cafés, museums and markets while keeping the approved prices.
 - **Geo-clustered itinerary + pacing guardrail**: attractions are grouped into compact zones before writing (one zone per day, ≤3 stops, small day radius). If LLM text puts a stop from another day's zone on a day, the guardrail swaps in the clustered plan.
 - **Real-time SSE streaming**: `POST /api/travel/stream` and `/resume/stream` stream each graph node as it finishes; the UI stepper and trace are driven by real graph events, not timers.
-- **MCP-style tool registry**: tools (`flights.search`, `hotels.search`, `transport.search`, `weather.forecast`, `itinerary.geo_plan`) are registered with JSON schemas and served over JSON-RPC (`GET /api/tools`, `POST /api/mcp`: `initialize`, `tools/list`, `tools/call`).
+- **MCP-style tool registry**: tools (`flights.search`, `hotels.search`, `transport.search`, `weather.forecast`, `itinerary.geo_plan`, `places.attractions`, `events.search`) are registered with JSON schemas and served over JSON-RPC (`GET /api/tools`, `POST /api/mcp`: `initialize`, `tools/list`, `tools/call`).
 
 It works **without any API keys** (demo mode: template writer + estimated prices), and
 switches to **live Groq LLM + live SerpApi (Google Flights / Google Hotels) prices** when keys are set.
@@ -56,12 +56,15 @@ switches to **live Groq LLM + live SerpApi (Google Flights / Google Hotels) pric
 flowchart TD
     START([START]) --> P[parse_request]
     P -->|invalid budget/destination| END([END])
-    P -->|valid| F[flight_agent]
-    P -->|valid| H[hotel_agent]
-    P -->|valid| X[transport_agent]
+    P -->|valid| S[supervisor]
+    S --> F[flight_agent]
+    S --> H[hotel_agent]
+    S --> X[transport_agent]
+    S --> D[destination_agent]
     F --> B[budget_critic]
     H --> B
     X -.->|first pass only| B
+    D -.->|first pass only| B
     B -->|verdict = over & retries left| T[tighten caps]
     T -->|flight + hotel only| F
     T --> H
@@ -76,13 +79,13 @@ flowchart TD
 
 ### Supervisor: deterministic routing instead of an LLM supervisor
 
-Some reference diagrams use an LLM supervisor that decides the next step at every node.
-This project does **not** use one. `route_after_parse` fans out to the flight, hotel and
-transport agents in parallel, and `route_after_critic` is a deterministic conditional
-edge that loops on the Budget Critic verdict. Reason: fewer LLM calls (lower latency and
-cost), predictable graph paths, and budget math that cannot be changed by a model
-mistake. Human review with `interrupt()` is the only place where the user changes the
-path.
+The `supervisor` node covers the Supervisor Agent box, but it is deterministic (no LLM
+call). It reads the parsed trip and picks the worker list (`flight_agent`, `hotel_agent`,
+`transport_agent`, `destination_agent`), and `route_after_supervisor` fans out to them
+in parallel. `route_after_budget` loops on the Budget Critic verdict. Reason: fewer LLM
+calls (lower latency and cost), predictable graph paths, and budget math that cannot be
+changed by a model mistake. Human review with `interrupt()` is the only place where the
+user changes the path.
 
 ### 1. Parallel execution
 
@@ -153,6 +156,8 @@ tools/
   routes.py              flight/train/bus/cab modes, group pricing, OSRM/Nominatim roads, Leaflet map data
   live_transport.py      live train (RailCore) and optional experimental bus scraper (UpScrape) (opt-in keys)
   weather.py             day-wise forecast + rain alerts (OpenWeatherMap key or key-free Open-Meteo)
+  destination.py         Destination Research: places (Google Places or curated), tips, weather/events summary
+  events.py              News & Events API (Ticketmaster Discovery) with offline fallback
   clustering.py          curated attraction coordinates, geographic clusters, pacing plan + guardrail
   mcp.py                 MCP-style tool registry (JSON schemas, tools/list, tools/call)
   serpapi.py             tiny SerpApi client (urllib)
@@ -229,6 +234,8 @@ trip history is only for the life of the instance.
 | `OPENWEATHER_API_KEY` | no | OpenWeatherMap key for the weather strip + rain re-planner (free tier, 5-day/3-hour forecast aggregated by day): <https://openweathermap.org/api>. Without it, the key-free Open-Meteo forecast API is used. |
 | `WEATHER_LOOKUP_ONLINE` | no | `1` (default when `ROUTE_LOOKUP_ONLINE=1`): allow online weather lookups. `0`: hide weather and turn off the re-planner. |
 | `WEATHER_RAIN_THRESHOLD` | no | Rain probability (%) that marks a day as a rain-risk alert. Default `50`. |
+| `GOOGLE_PLACES_API_KEY` | no | Google Places API key for live attraction search in the Destination Research agent: <https://console.cloud.google.com/>. Without it the curated attraction list is used. |
+| `TICKETMASTER_API_KEY` | no | Ticketmaster Discovery API key for live events and festivals on the trip dates: <https://developer.ticketmaster.com/>. Without it the events row shows an offline note. |
 | `LANGCHAIN_TRACING_V2` | no | `true` turns on LangSmith tracing for every LangGraph node. No code change is needed. |
 | `LANGCHAIN_API_KEY` | no | LangSmith API key: <https://smith.langchain.com/> → Settings → API Keys. Without it, tracing is off and the custom trace in the API/UI is still used. |
 | `LANGCHAIN_PROJECT` | no | LangSmith project name. Example: `TripMate-Pro`. |
@@ -288,7 +295,7 @@ payload, and the final Markdown answer.
 python -m pytest -q
 ```
 
-127 tests, no network and no API keys:
+133 tests, no network and no API keys:
 
 - `tests/test_parser.py` — budget/currency/day/route parsing, multi-stop routes, natural-language start dates (`next Friday`, `15 May`, `in 2 weeks`, etc.) and validation errors.
 - `tests/test_budget.py` — verdict thresholds, missing options, transport-aware totals (bus replaces flight; flight mode adds only the road transfer), money formatting.
@@ -305,6 +312,7 @@ python -m pytest -q
 - `tests/test_weather.py` — Open-Meteo aggregation + alerts (mocked HTTP), OpenWeatherMap provider with key, weather off mode, rain re-plan rewrites day 2 indoors and keeps prices, guard errors (not approved / no alert / forecast unavailable / missing thread), `/weather` and `/replan` API.
 - `tests/test_clustering.py` — compact day zones (≤3 stops, small radius), multi-stop route order, unknown destination fallback, pacing validation, LLM guardrail swap to clustered plan, real attraction names in template itinerary.
 - `tests/test_mcp.py` — `/api/tools` list, `initialize`/`tools/list`/`tools/call`, transport + geo tools, in-band tool errors, unknown method `-32601`, bad JSON 400.
+- `tests/test_destination.py` — Destination Research agent (curated places, Google Places key + fallback), events tool (Ticketmaster + offline), supervisor routing, destination research in the final answer, LangSmith env setup.
 
 ## How to reach: transport modes
 

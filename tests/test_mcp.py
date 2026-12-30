@@ -17,6 +17,7 @@ def test_tools_endpoint_lists_builtin_tools():
     assert names == {
         "flights.search", "hotels.search", "transport.search",
         "weather.forecast", "itinerary.geo_plan",
+        "places.attractions", "events.search",
     }
     for tool in body["tools"]:
         assert tool["description"]
@@ -33,7 +34,7 @@ def test_mcp_initialize_and_tools_list():
 
     listed = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = listed.json()["result"]["tools"]
-    assert len(tools) == 5
+    assert len(tools) == 7
 
 
 def test_mcp_tools_call_runs_transport_and_geo_tools():

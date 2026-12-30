@@ -711,6 +711,56 @@ textarea::placeholder {
 
 /* ----------------------------------------------------------- approval */
 
+.destination-box {
+    margin: 4px 0 14px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 0.82rem;
+}
+
+.destination-box h3 {
+    margin: 0;
+    font-size: 0.86rem;
+    font-weight: 700;
+}
+
+.destination-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    line-height: 1.45;
+    color: #cbd5f5;
+}
+
+.destination-label {
+    min-width: 120px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    padding-top: 3px;
+}
+
+.destination-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.destination-tag {
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: rgba(109, 140, 255, 0.1);
+    border: 1px solid rgba(109, 140, 255, 0.25);
+    font-size: 0.74rem;
+}
+
 .approval-section {
     border-color: rgba(255, 182, 92, 0.28);
 }

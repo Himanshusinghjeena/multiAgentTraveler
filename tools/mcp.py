@@ -8,6 +8,8 @@ description, JSON input schema and handler:
     transport.search   road/rail/bus/cab modes with a flight fare applied
     weather.forecast   trip forecast + rain alerts (OpenWeatherMap/Open-Meteo)
     itinerary.geo_plan geographic clustering + pacing plan
+    places.attractions attractions for a place (Google Places or curated)
+    events.search      live events for the trip dates (Ticketmaster or offline)
 
 The registry speaks the MCP JSON-RPC methods (``initialize``, ``tools/list``,
 ``tools/call``, ``ping``) at ``POST /api/mcp`` and ``GET /api/tools``. A new
@@ -22,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from planning.parser import TripRequest
-from tools import clustering, weather
+from tools import clustering, destination as destination_tools, events, weather
 from tools.flights import search_flights
 from tools.hotels import search_hotels
 from tools.routes import search_transport
@@ -227,6 +229,50 @@ def default_registry() -> ToolRegistry:
             "type": "object", "properties": {"trip": _TRIP_SCHEMA}, "required": ["trip"],
         },
         handler=geo_plan,
+    ))
+
+    def attractions(arguments: dict[str, Any]) -> Any:
+        place = str(arguments.get("place") or "").strip()
+        if not place:
+            trip = _trip_from_args(arguments)
+            place = trip.destination_city
+        return destination_tools.places_for_place(place, limit=int(arguments.get("limit") or 8))
+
+    def events_search(arguments: dict[str, Any]) -> Any:
+        place = str(arguments.get("place") or "").strip()
+        if place:
+            return events.events_for_place(
+                place,
+                start_date=arguments.get("start_date"),
+                end_date=arguments.get("end_date"),
+            )
+        trip = _trip_from_args(arguments)
+        return events.events_for_trip(trip)
+
+    registry.register(ToolSpec(
+        name="places.attractions",
+        description="Attractions for a place (Google Places when GOOGLE_PLACES_API_KEY is set, else curated coordinates).",
+        input_schema={
+            "type": "object", "properties": {
+                "trip": _TRIP_SCHEMA,
+                "place": {"type": "string"},
+                "limit": {"type": "integer", "default": 8},
+            },
+        },
+        handler=attractions,
+    ))
+    registry.register(ToolSpec(
+        name="events.search",
+        description="Live events and festivals for the destination and trip dates (Ticketmaster when a key is set).",
+        input_schema={
+            "type": "object", "properties": {
+                "trip": _TRIP_SCHEMA,
+                "place": {"type": "string"},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
+            },
+        },
+        handler=events_search,
     ))
     return registry
 
